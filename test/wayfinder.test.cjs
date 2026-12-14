@@ -877,8 +877,8 @@ test("kube direct --print writes an isolated kubeconfig using aws eks get-token"
     runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }]]),
   });
   assert.equal(r.code, 0, r.err);
-  const file = path.join(home, "state", "acme", "kube", "acme-prod-eks-main.json");
-  assert.match(r.out, /acme-prod-eks-main\.json/);
+  const file = path.join(home, "kubeconfigs", "acme--acme-prod-eks-main.yaml");
+  assert.match(r.out, /acme--acme-prod-eks-main\.yaml/);
   const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal(cfg["current-context"], "acme-prod-eks-main");
   assert.equal(cfg.clusters[0].cluster.server, "https://ABC123.gr7.ap-south-1.eks.amazonaws.com");
@@ -898,7 +898,7 @@ test("kube direct opens a shell with KUBECONFIG set", async () => {
   });
   assert.equal(r.code, 0, r.err);
   assert.equal(r.runner.shellCalls[0].label, "acme-prod-eks-main");
-  assert.match(r.runner.shellCalls[0].env.KUBECONFIG, /acme-prod-eks-main\.json$/);
+  assert.match(r.runner.shellCalls[0].env.KUBECONFIG, /acme--acme-prod-eks-main\.yaml$/);
 });
 
 test("kube ssm-forward tunnels to the API and closes the tunnel on exit", async () => {
@@ -912,7 +912,7 @@ test("kube ssm-forward tunnels to the API and closes the tunnel on exit", async 
   assert.match(t.line, /^aws ssm start-session --target i-0fed9876cba543210 --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters host=ABC123\.gr7\.ap-south-1\.eks\.amazonaws\.com,portNumber=443,localPortNumber=(\d+)$/);
   const port = /localPortNumber=(\d+)/.exec(t.line)[1];
   assert.equal(t.stopped, true);
-  const cfg = JSON.parse(fs.readFileSync(path.join(home, "state", "acme", "kube", "acme-dev-eks-dev.json"), "utf8"));
+  const cfg = JSON.parse(fs.readFileSync(path.join(home, "kubeconfigs", "acme--acme-dev-eks-dev.yaml"), "utf8"));
   assert.equal(cfg.clusters[0].cluster.server, `https://localhost:${port}`);
   assert.equal(cfg.clusters[0].cluster["tls-server-name"], "ABC123.gr7.ap-south-1.eks.amazonaws.com");
 });
@@ -1175,7 +1175,7 @@ test("kube gke: internal-IP kubeconfig, shell keeps the client's gcloud config",
   assert.equal(code, 0);
   const call = runner.calls.find((c) => c.line.startsWith("gcloud container clusters get-credentials"));
   assert.equal(call.line, "gcloud container clusters get-credentials gke-globex-dev --location europe-west2 --project globex-dev-4821 --internal-ip");
-  const file = path.join(home, "state", "globex", "kube", "globex-gcp-dev-gke-dev.yaml");
+  const file = path.join(home, "kubeconfigs", "globex--globex-gcp-dev-gke-dev.yaml");
   assert.equal(call.env.KUBECONFIG, file);
   assert.equal(runner.shellCalls[0].env.KUBECONFIG, file);
   assert.equal(runner.shellCalls[0].env.CLOUDSDK_CONFIG, path.join(home, "state", "globex", "gcloud"));
@@ -1187,7 +1187,7 @@ test("kube aks --print: get-credentials to its own file, then kubelogin", async 
   const runner = cloudRunner([["az aks get-credentials", {}], ["kubelogin convert-kubeconfig", {}]]);
   const { code, out } = await cli(["kube", "globex-azure-prod", "aks-prod", "--reason", "INC-1", "--print"], home, { runner });
   assert.equal(code, 0);
-  const file = path.join(home, "state", "globex", "kube", "globex-azure-prod-aks-prod.yaml");
+  const file = path.join(home, "kubeconfigs", "globex--globex-azure-prod-aks-prod.yaml");
   assert.ok(runner.calls.some((c) => c.line === `az aks get-credentials --resource-group rg-aks --name aks-globex-prod --subscription 0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0 --file ${file} --overwrite-existing --output none`));
   assert.ok(runner.calls.some((c) => c.line === `kubelogin convert-kubeconfig -l azurecli --kubeconfig ${file}`));
   assert.match(out, /AZURE_CONFIG_DIR/);
@@ -1928,7 +1928,7 @@ test("db azure-db bastion-forward: token, then a tunnel through Bastion and the 
 
 test("kube aks bastion-forward: kubeconfig points at the tunnel, tunnel closes with the shell", async () => {
   const home = multiHome();
-  const file = path.join(home, "state", "globex", "kube", "globex-azure-prod-aks-ops.yaml");
+  const file = path.join(home, "kubeconfigs", "globex--globex-azure-prod-aks-ops.yaml");
   const runner = cloudRunner([["kubelogin convert-kubeconfig", {}]]);
   const run = runner.run.bind(runner);
   runner.run = async (env, name, args) => {
@@ -2016,7 +2016,7 @@ test("login azure --device-code: a failed sign-in says the code expired, not to 
 
 test("kube aks bastion-forward: a tunnel that does not open shows what az said", async () => {
   const home = multiHome();
-  const file = path.join(home, "state", "globex", "kube", "globex-azure-prod-aks-ops.yaml");
+  const file = path.join(home, "kubeconfigs", "globex--globex-azure-prod-aks-ops.yaml");
   const runner = cloudRunner([["kubelogin convert-kubeconfig", {}]]);
   const run = runner.run.bind(runner);
   runner.run = async (env, name, args) => {

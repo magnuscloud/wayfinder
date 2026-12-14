@@ -350,8 +350,11 @@ or similar (set up in `~/.bashrc`) is found.
   password). Use `--show-password` to print it instead. In `ssm-forward`
   mode it also opens a port-forward tunnel on a local port (`local_port`,
   or the database port + 10000) and keeps it open until you press Ctrl+C.
-- **kube**: writes a separate kubeconfig for the cluster in
-  `<home>/state/<client>/kube/` (your `~/.kube/config` is never touched).
+- **kube**: writes a separate kubeconfig for the cluster into one folder,
+  `<home>/kubeconfigs/`, one file per client and cluster named
+  `<client>--<account>-<resource>.yaml` (for example `acme--acme-prod-eks-main.yaml`).
+  Your `~/.kube/config` is never touched. Kubeconfigs from older versions
+  in `<home>/state/<client>/kube/` are left where they are.
   It signs in with `aws eks get-token` using the client's isolated profile,
   so no token is stored. Then it opens a new shell (PowerShell on Windows)
   with `KUBECONFIG` set and the context in the prompt; type `exit` to leave.

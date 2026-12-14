@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.41.0";
+const VERSION = "0.42.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2036,7 +2036,7 @@ async function dbCommand(deps, io, opts, client, account, res) {
 }
 
 // kube: gives kubectl access to an EKS cluster.
-//  - Writes a separate kubeconfig per cluster under <home>/state/<client>/kube/,
+//  - Writes a separate kubeconfig per cluster into <home>/kubeconfigs/,
 //    never touching ~/.kube/config. It signs in with `aws eks get-token`
 //    using the client's isolated AWS profile, so no token is stored.
 //  - direct: the kubeconfig points at the cluster's private endpoint.
@@ -2076,10 +2076,18 @@ function kubeconfigFor(home, client, account, res, cluster, server) {
   };
 }
 
-function writeKubeconfig(home, client, account, res, config) {
-  const dir = path.join(home, "state", client.client, "kube");
+// Every kubeconfig lives in one folder, <home>/kubeconfigs/, one file per
+// client and cluster: <client>--<account>-<resource>.<ext>. The home is
+// %USERPROFILE%\.wayfinder on Windows and ~/.wayfinder under WSL.
+function kubeconfigPath(home, client, account, res, ext) {
+  const dir = path.join(home, "kubeconfigs");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = path.join(dir, `${account.name}-${res.name}.json`);
+  const safe = (s) => String(s).replace(/[^A-Za-z0-9._-]/g, "_");
+  return path.join(dir, `${safe(client.client)}--${safe(account.name)}-${safe(res.name)}.${ext}`);
+}
+
+function writeKubeconfig(home, client, account, res, config) {
+  const file = kubeconfigPath(home, client, account, res, "yaml");
   const tmp = file + ".tmp";
   // kubectl reads JSON kubeconfig files as well as YAML.
   fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
@@ -2492,9 +2500,7 @@ function tunnelKubeconfig(text, port) {
 }
 
 function kubeFile(home, client, account, res) {
-  const dir = path.join(home, "state", client.client, "kube");
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return path.join(dir, `${account.name}-${res.name}.yaml`);
+  return kubeconfigPath(home, client, account, res, "yaml");
 }
 
 async function kubeCloud(deps, io, opts, client, account, res) {
