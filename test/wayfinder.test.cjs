@@ -2622,3 +2622,292 @@ test("ui launch replaces a previous Wayfinder UI on the port, but never another 
   assert.equal(code, 1);
   assert.match(err, /not a Wayfinder UI/);
 });
+
+// ---------- background UI, stop, Quit and Update ----------
+
+// A runner for git that answers from a list, like fakeRunner, but can also
+// fail to start (git not installed).
+function gitRunner(responses, { missing = false } = {}) {
+  const calls = [];
+  return {
+    calls,
+    async run(env, name, args) {
+      const line = [name, ...args.slice(2)].join(" "); // drop "-C <dir>"
+      calls.push({ line, env });
+      if (missing) throw new Error("git not found");
+      for (const [prefix, r] of responses) if (line.startsWith(prefix)) return { stdout: "", stderr: "", code: 0, ...(typeof r === "function" ? r() : r) };
+      throw new Error("no fake response for " + line);
+    },
+  };
+}
+const GIT_ON_MAIN = [
+  ["git ls-files", { stdout: "wayfinder.cjs\n" }],
+  ["git rev-parse --abbrev-ref HEAD", { stdout: "main\n" }],
+  ["git config --get branch.main.remote", { stdout: "origin\n" }],
+  ["git remote", { stdout: "origin\n" }],
+  ["git fetch", {}],
+];
+const BEHIND_2 = [
+  ["git rev-list --left-right --count", { stdout: "0\t2\n" }],
+  ["git log", { stdout: "abc1234\tAdd the thing (0.44.0)\ndef5678\tFix the other thing\n" }],
+  ["git show", { stdout: 'const VERSION = "0.44.0";\n' }],
+];
+
+test("update: reports why a copy can't update (no git, zip copy, branch, offline)", async () => {
+  let u = w.makeUpdater({ runner: gitRunner([], { missing: true }), version: "1.0.0" });
+  assert.equal((await u.check()).kind, "no-git");
+  u = w.makeUpdater({ runner: gitRunner([["git ls-files", { code: 128, stderr: "fatal: not a git repository" }]]), version: "1.0.0" });
+  const zip = await u.check();
+  assert.equal(zip.kind, "not-git");
+  assert.match(zip.message, /release zip/);
+  assert.equal(zip.can, false);
+  u = w.makeUpdater({ runner: gitRunner([["git ls-files", { stdout: "wayfinder.cjs" }], ["git rev-parse --abbrev-ref HEAD", { stdout: "my-work\n" }]]), version: "1.0.0" });
+  const br = await u.check();
+  assert.equal(br.kind, "branch");
+  assert.match(br.message, /branch "my-work", not main/);
+  const off = gitRunner([...GIT_ON_MAIN.filter(([p]) => p !== "git fetch"), ["git fetch", { code: 128, stderr: "fatal: unable to access 'https://github.com/x/': Could not resolve host: github.com\n" }]]);
+  u = w.makeUpdater({ runner: off, version: "1.0.0" });
+  const o = await u.check();
+  assert.equal(o.kind, "offline");
+  assert.match(o.message, /Could not resolve host/);
+  // git is told never to ask for a password.
+  assert.equal(off.calls[0].env.GIT_TERMINAL_PROMPT, "0");
+  // The fetch only updates origin/main: nothing else in the copy changes.
+  assert.match(off.calls.find((c) => c.line.startsWith("git fetch")).line, /^git fetch --quiet --no-tags origin \+refs\/heads\/main:refs\/remotes\/origin\/main$/);
+});
+
+test("update: up to date, available, local changes and own commits", async () => {
+  let u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ["git rev-list", { stdout: "0\t0\n" }]]), version: "1.0.0" });
+  let s = await u.check();
+  assert.equal(s.kind, "current");
+  assert.equal(s.available, false);
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: "" }]]), version: "1.0.0" });
+  s = await u.check();
+  assert.equal(s.kind, "available");
+  assert.equal(s.can, true);
+  assert.equal(s.behind, 2);
+  assert.equal(s.latest, "0.44.0");
+  assert.deepEqual(s.commits[0], { hash: "abc1234", subject: "Add the thing (0.44.0)" });
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: " M wayfinder.cjs\n M README.md\n" }]]), version: "1.0.0" });
+  s = await u.check();
+  assert.equal(s.kind, "dirty");
+  assert.equal(s.available, true);
+  assert.equal(s.can, false);
+  assert.match(s.message, /changed wayfinder\.cjs, README\.md.*won't overwrite/);
+  assert.equal((await u.apply()).ok, false);
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ["git rev-list", { stdout: "3\t2\n" }], ...BEHIND_2.slice(1)]), version: "1.0.0" });
+  s = await u.check();
+  assert.equal(s.kind, "diverged");
+  assert.equal(s.can, false);
+  assert.match(s.message, /3 commits of its own/);
+});
+
+test("update: apply fast-forwards main, and goes back if the new version doesn't start", async () => {
+  let runner = gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}]]);
+  let u = w.makeUpdater({ runner, version: "1.0.0", verify: async () => ({ ok: true, version: "0.44.0" }) });
+  let r = await u.apply();
+  assert.deepEqual(r, { ok: true, from: "1.0.0", to: "0.44.0", commits: 2 });
+  assert.ok(runner.calls.some((c) => c.line === "git merge --ff-only --quiet refs/remotes/origin/main"));
+  assert.equal(u.state.kind, "updated");
+  // Nothing but fetch, merge --ff-only and reads.
+  for (const c of runner.calls) assert.match(c.line, /^git (ls-files|rev-parse|config --get|remote$|fetch|rev-list|log|show|status|merge --ff-only)/);
+  runner = gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}], ["git reset", {}]]);
+  u = w.makeUpdater({ runner, version: "1.0.0", verify: async () => ({ ok: false, error: "SyntaxError: Unexpected token" }) });
+  r = await u.apply();
+  assert.equal(r.ok, false);
+  assert.match(r.error, /didn't start \(SyntaxError: Unexpected token\), so Wayfinder stayed on 1\.0\.0/);
+  assert.ok(runner.calls.some((c) => c.line === "git reset --keep 0ld"));
+});
+
+test("update: a real git clone updates from main", async (t) => {
+  const { execFileSync, execFile } = require("node:child_process");
+  try { execFileSync("git", ["--version"], { stdio: "ignore" }); } catch { return t.skip("git is not installed"); }
+  const root = tmp();
+  const g = (cwd, ...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", ...a], { cwd, stdio: "pipe" }).toString();
+  const src = path.join(root, "src");
+  fs.mkdirSync(src);
+  g(src, "init", "-q");
+  const script = (v) => `const VERSION = "${v}";\nif (process.argv[2] === "version") console.log("wayfinder " + VERSION);\n`;
+  fs.writeFileSync(path.join(src, "wayfinder.cjs"), script("1.0.0"));
+  g(src, "add", "."); g(src, "commit", "-q", "-m", "first");
+  g(root, "clone", "-q", src, "copy");
+  const copy = path.join(root, "copy");
+  fs.writeFileSync(path.join(src, "wayfinder.cjs"), script("1.1.0"));
+  g(src, "commit", "-q", "-am", "Newer (1.1.0)");
+  const runner = { run: (env, name, args, { timeoutMs = 30000 } = {}) => new Promise((resolve, reject) => {
+    execFile(name, args, { env: { ...process.env, ...env }, timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
+      if (err && typeof err.code !== "number") return reject(err);
+      resolve({ stdout: String(stdout), stderr: String(stderr), code: err ? err.code : 0 });
+    });
+  }) };
+  const u = w.makeUpdater({ runner, file: path.join(copy, "wayfinder.cjs"), version: "1.0.0" });
+  let s = await u.check();
+  assert.equal(s.kind, "available", s.message);
+  assert.equal(s.latest, "1.1.0");
+  assert.equal(s.commits[0].subject, "Newer (1.1.0)");
+  const r = await u.apply();
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.to, "1.1.0");
+  assert.match(fs.readFileSync(path.join(copy, "wayfinder.cjs"), "utf8"), /1\.1\.0/);
+  // Local changes are never overwritten.
+  fs.writeFileSync(path.join(src, "wayfinder.cjs"), script("1.2.0"));
+  g(src, "commit", "-q", "-am", "Newer (1.2.0)");
+  fs.appendFileSync(path.join(copy, "wayfinder.cjs"), "// mine\n");
+  s = await u.check();
+  assert.equal(s.kind, "dirty");
+  assert.equal((await u.apply()).ok, false);
+  assert.match(fs.readFileSync(path.join(copy, "wayfinder.cjs"), "utf8"), /\/\/ mine/);
+});
+
+async function withQuitUI(extra, fn) {
+  const home = cliHome();
+  const session = "k".repeat(64);
+  const calls = { quit: 0, restart: 0 };
+  const handler = w.createUIHandler({ port: 9000, token: TOKEN, session, home, version: "test", instance: "i1",
+    onQuit: () => { calls.quit++; }, restart: () => { calls.restart++; },
+    deps: { home, runner: healthy(), net: fakeNet(), getenv: () => undefined, killTree: () => {} }, ...extra });
+  const server = http.createServer(handler);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const req = (method, p, headers = {}, body) => new Promise((resolve, reject) => {
+    const h = { Host: "127.0.0.1:9000", ...headers };
+    if (body !== undefined) h["Content-Type"] = "application/json";
+    const r = http.request({ host: "127.0.0.1", port, method, path: p, headers: h }, (res) => {
+      let d = ""; res.on("data", (c) => { d += c; }); res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: d }));
+    });
+    r.on("error", reject);
+    if (body !== undefined) r.write(JSON.stringify(body));
+    r.end();
+  });
+  const signedIn = { Cookie: `wayfinder_session=${session}`, Origin: ORIGIN };
+  try { await fn({ req, calls, home, session, signedIn }); } finally { server.close(); }
+}
+
+test("ui: the CLI's link and stop need the session key and no browser Origin", () => withQuitUI({}, async ({ req, calls, session }) => {
+  assert.equal((await req("POST", "/api/cli/link")).status, 403);
+  assert.equal((await req("POST", "/api/cli/link", { "X-Wayfinder-Key": "wrong" })).status, 403);
+  assert.equal((await req("POST", "/api/cli/link", { "X-Wayfinder-Key": session, Origin: ORIGIN })).status, 403);
+  assert.equal((await req("POST", "/api/cli/stop", { "X-Wayfinder-Key": session, Host: "evil.example:9000" })).status, 403);
+  const link = JSON.parse((await req("POST", "/api/cli/link", { "X-Wayfinder-Key": session })).body);
+  assert.match(link.path, /^\/\?token=[0-9a-f]{64}$/);
+  // The link signs a browser in once.
+  const first = await req("GET", link.path);
+  assert.equal(first.status, 303);
+  assert.match(first.headers["set-cookie"][0], new RegExp(`wayfinder_session=${session};`));
+  assert.equal((await req("GET", link.path)).status, 401);
+  assert.equal(calls.quit, 0);
+  assert.equal((await req("POST", "/api/cli/stop", { "X-Wayfinder-Key": session })).status, 200);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(calls.quit, 1);
+}));
+
+test("ui: Quit stops the server and can end the open sessions", () => withQuitUI({}, async ({ req, calls, home, signedIn }) => {
+  // Changes need the UI's own origin.
+  assert.equal((await req("POST", "/api/quit", { Cookie: signedIn.Cookie }, {})).status, 403);
+  const dir = path.join(home, "state", "sessions");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "s1.json"), JSON.stringify({ id: "s1", pid: process.pid, kind: "Shell", resource: "web-01", platform: process.platform, wsl: false, started: "2026-01-01" }));
+  let r = JSON.parse((await req("POST", "/api/quit", signedIn, {})).body);
+  assert.deepEqual(r, { ok: true, stopping: true, ended: 0, left: 0 });
+  assert.ok(fs.existsSync(path.join(dir, "s1.json")));
+  r = JSON.parse((await req("POST", "/api/quit", signedIn, { endSessions: true })).body);
+  assert.equal(r.ended, 1);
+  assert.ok(!fs.existsSync(path.join(dir, "s1.json")));
+  await new Promise((ok) => setTimeout(ok, 300));
+  assert.equal(calls.quit, 2);
+  const page = await req("GET", "/", signedIn);
+  assert.match(page.body, /id="quit"/);
+  assert.match(page.body, /id="update"/);
+}));
+
+test("ui: Update shows on ping, applies, then restarts", async () => {
+  const runner = gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}]]);
+  const updater = w.makeUpdater({ runner, version: "test", verify: async () => ({ ok: true, version: "0.44.0" }) });
+  await withQuitUI({ updater }, async ({ req, calls, signedIn }) => {
+    let ping = JSON.parse((await req("GET", "/api/ping", signedIn)).body);
+    assert.equal(ping.update.kind, "unknown");
+    assert.equal((await req("POST", "/api/update/check", { Cookie: signedIn.Cookie })).status, 403);
+    const s = JSON.parse((await req("POST", "/api/update/check", signedIn)).body);
+    assert.equal(s.kind, "available");
+    ping = JSON.parse((await req("GET", "/api/ping", signedIn)).body);
+    assert.deepEqual(ping.update, { available: true, can: true, behind: 2, latest: "0.44.0", kind: "available" });
+    const r = JSON.parse((await req("POST", "/api/update/apply", signedIn)).body);
+    assert.equal(r.ok, true);
+    assert.equal(r.restarting, true);
+    assert.match(r.message, /Updated to 0\.44\.0/);
+    await new Promise((ok) => setTimeout(ok, 300));
+    assert.equal(calls.restart, 1);
+  });
+  // A copy that can't update says why, and nothing restarts.
+  const zip = w.makeUpdater({ runner: gitRunner([["git ls-files", { code: 128 }]]), version: "test" });
+  await withQuitUI({ updater: zip }, async ({ req, calls, signedIn }) => {
+    const r = await req("POST", "/api/update/apply", signedIn);
+    assert.equal(r.status, 409);
+    assert.match(JSON.parse(r.body).error, /release zip/);
+    await new Promise((ok) => setTimeout(ok, 300));
+    assert.equal(calls.restart, 0);
+  });
+});
+
+test("ui --background keeps running on its own; a second start opens it; stop ends it", async () => {
+  const home = cliHome();
+  const port = 43000 + Math.floor(Math.random() * 2000);
+  const io = (extra = {}) => {
+    const o = { out: "", err: "" };
+    o.io = { out: (s) => { o.out += s; }, err: (s) => { o.err += s; }, getenv: (k) => (k === "WAYFINDER_HOME" ? home : undefined), homedir: () => "/nonexistent",
+      runner: healthy(), net: fakeNet(), ...extra };
+    return o;
+  };
+  let pid = 0;
+  try {
+    const a = io();
+    assert.equal(await w.main(["ui", "--background", "--no-browser", "--port", String(port)], a.io), 0, a.out + a.err);
+    assert.match(a.out, /running in the background on port \d+ \(process (\d+)\)/);
+    pid = Number(/process (\d+)/.exec(a.out)[1]);
+    assert.notEqual(pid, process.pid);
+    const url = /(http:\/\/127\.0\.0\.1:\d+\/\?token=[0-9a-f]{64})/.exec(a.out)[1];
+    // The printed link signs a browser in.
+    const signIn = await get(port, url.slice(url.indexOf("/?")));
+    assert.equal(signIn.status, 303);
+    const lock = w.readUiLock(home);
+    assert.equal(lock.pid, pid);
+    assert.equal(lock.background, true);
+    // The token is not in the log.
+    assert.doesNotMatch(fs.readFileSync(path.join(home, "state", "ui.log"), "utf8"), /token=/);
+    // A second start opens the running one with a new one-time link.
+    const opened = [];
+    const b = io({ openBrowser: (u) => opened.push(u) });
+    assert.equal(await w.main(["ui", "--background"], b.io), 0, b.err);
+    assert.match(b.out, /already running in the background on port/);
+    assert.equal(opened.length, 1);
+    assert.equal((await get(port, opened[0].slice(opened[0].indexOf("/?")))).status, 303);
+    assert.equal(JSON.parse((await get(port, "/api/identity")).body).pid, pid);
+    // stop
+    const c = io();
+    assert.equal(await w.main(["stop"], c.io), 0, c.err);
+    assert.match(c.out, new RegExp(`Stopped the Wayfinder UI on port ${port} \\(process ${pid}\\)`));
+    assert.equal(await fetchOK(port), false);
+    assert.equal(w.readUiLock(home), null);
+    const d = io();
+    assert.equal(await w.main(["stop"], d.io), 0);
+    assert.match(d.out, /not running/);
+    pid = 0;
+  } finally {
+    if (pid) try { process.kill(pid); } catch { /* gone */ }
+  }
+});
+
+async function fetchOK(port) {
+  try { await get(port, "/api/identity"); return true; } catch { return false; }
+}
+
+test("stop leaves a UI from another Wayfinder folder alone", async () => {
+  const other = http.createServer((q, r) => { r.setHeader("Content-Type", "application/json"); r.end(JSON.stringify({ app: "wayfinder", pid: 1, instance: "x" })); });
+  const port = 45000 + Math.floor(Math.random() * 2000);
+  await new Promise((ok) => other.listen(port, "127.0.0.1", ok));
+  try {
+    const r = await cli(["stop", "--port", String(port)], cliHome());
+    assert.equal(r.code, 1);
+    assert.match(r.err, /another Wayfinder folder/);
+  } finally { other.close(); }
+});

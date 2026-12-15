@@ -59,8 +59,9 @@ cd $HOME
 git clone https://github.com/magnuscloud/wayfinder.git
 cd wayfinder
 
-# 3. Run it
-node wayfinder.cjs ui
+# 3. Run it. --background keeps it running after you close this window;
+#    Quit in the UI (or: node wayfinder.cjs stop) stops it
+node wayfinder.cjs ui --background
 ```
 
 ### WSL (Ubuntu)
@@ -95,8 +96,14 @@ Terminal installed (it comes with Windows 11).
 tab opens, use the link it prints. Then go to **Clients**, **Add client** (or
 **Import** a starter file from a colleague), and **Sign in**. **Diagnose**
 on any resource (or `node wayfinder.cjs doctor <account>`) checks the tools
-and every step. Later, update and start with `git pull && node wayfinder.cjs
-ui` (PowerShell: `git pull; node wayfinder.cjs ui`). Press Ctrl+C to stop.
+and every step.
+
+Plain `node wayfinder.cjs ui` runs only while its window is open (Ctrl+C
+stops it). `node wayfinder.cjs ui --background` starts it with no window, so
+it keeps running after you close the terminal; running it again just opens
+the running one in your browser. **Quit** at the top right of the UI, or
+`node wayfinder.cjs stop`, stops it. **Update** next to it gets the latest
+version from main and restarts Wayfinder (see [Updating](#updating)).
 
 Private, keyless access to client cloud resources.
 
@@ -207,10 +214,11 @@ and will get more polish later.
 
 ## Quick start (Windows PowerShell)
 
-Already set up? Update and start the UI:
+Already set up? Start the UI in the background (**Update** in the UI gets
+the latest version):
 
 ```powershell
-git pull; node wayfinder.cjs ui
+node wayfinder.cjs ui --background
 ```
 
 **1. Install the tools** (once). Skip Node.js if you already have version 18
@@ -270,40 +278,50 @@ node wayfinder.cjs discover acme-prod      # list what the account has, ready to
 node wayfinder.cjs doctor acme-prod        # check every step
 ```
 
-Starting the UI again (for example from the desktop shortcut) while a
-previous Wayfinder UI is still running replaces it: the old one is stopped
+Starting the UI again with plain `ui` while a previous Wayfinder UI is
+still running replaces it (`ui --background` opens the running one
+instead, unless it is an older version): the old one is stopped
 and a fresh one starts on the same port. It only does this when the process on
 the port is Wayfinder started from the same Wayfinder folder; any other
 program on the port is left alone and you get the "port in use" message.
 Terminals and tunnels the old UI opened keep running and stay under Sessions.
 An open browser tab reconnects by itself.
 
-Press Ctrl+C in PowerShell to stop the UI. `node wayfinder.cjs --help` lists
-every command and option.
+Press Ctrl+C in PowerShell to stop the UI, or **Quit** in the UI (also for
+`ui --background`, as is `node wayfinder.cjs stop`). `node wayfinder.cjs
+--help` lists every command and option.
 
 ## Desktop shortcut
 
 A **Wayfinder** shortcut on your Windows desktop, with the Wayfinder icon,
-that pulls the latest version and starts the UI. Run the block for your setup
-once, from the repository folder (no admin needed). Run it again if you move
-the repository.
+that starts the UI. Run the block for your setup once, from the repository
+folder (no admin needed). Run it again if you move the repository or
+Node.js.
 
 ### Windows (PowerShell)
 
-Run this from the repository folder:
+Run this from the repository folder. The shortcut starts Wayfinder in the
+background, with no window to keep open; a window shows for a moment while
+it starts. If Wayfinder is already running, it opens it in your browser
+instead. **Update** in the UI keeps it up to date, and **Quit** stops it.
 
 ```powershell
-git pull
 $repo = (Get-Location).Path
 $ico  = "$repo\docs\brand\wayfinder.ico"
+$node = (Get-Command node).Source                  # the node.exe you use
 $desk = [Environment]::GetFolderPath("Desktop")   # also finds a OneDrive desktop
 $s = (New-Object -ComObject WScript.Shell).CreateShortcut("$desk\Wayfinder.lnk")
-$s.TargetPath = "powershell.exe"
-$s.Arguments  = "-NoExit -Command `"git pull; node wayfinder.cjs ui`""
+$s.TargetPath = $node
+$s.Arguments  = "wayfinder.cjs ui --background"
 $s.WorkingDirectory = $repo
+$s.WindowStyle = 7                                 # starts minimized
 $s.IconLocation = "$ico,0"                         # the ,0 is required
 $s.Save()
 ```
+
+To start Wayfinder when you sign in to Windows, put a copy of the shortcut
+in your Startup folder (press Win+R and run `shell:startup`). No admin is
+needed.
 
 ### WSL (Ubuntu)
 
@@ -329,7 +347,10 @@ powershell.exe -NoProfile -Command "
 ```
 
 `bash -ic` starts an interactive shell, so a Node.js installed with asdf, nvm
-or similar (set up in `~/.bashrc`) is found.
+or similar (set up in `~/.bashrc`) is found. This shortcut keeps its window
+open while the UI runs. `ui --background` works in WSL too, but WSL may stop
+programs still running in it when its last window closes (it depends on
+your WSL version and settings), so in WSL the window is the reliable choice.
 
 ## Connecting to AWS
 
@@ -454,10 +475,51 @@ and OKE (through the OCI Bastion service) comes later.
 
 ```powershell
 node wayfinder.cjs ui                  # http://127.0.0.1:9000, opens your browser
+node wayfinder.cjs ui --background     # no window: keeps running after the terminal closes
 node wayfinder.cjs ui --port 9100      # if 9000 is taken
 node wayfinder.cjs ui --no-browser     # print the link only (--no-open works too)
 node wayfinder.cjs ui --new-session    # sign out every open tab
+node wayfinder.cjs stop                # stop the UI (same as Quit in the UI)
+node wayfinder.cjs stop --sessions     # also end every open shell, tunnel and kubectl session
 ```
+
+**Background mode.** `ui --background` starts the UI as its own process,
+with no window, and prints its link. It keeps running after you close the
+terminal and needs no admin rights. Its output goes to
+`<home>/state/ui.log`. Running `ui --background` again doesn't start a
+second copy: it opens the running one in your browser (unless the running
+one is an older version, which it replaces).
+
+**Quit**, at the top right of the UI, asks first, then stops Wayfinder and
+shows a page saying it has stopped. Shells, tunnels and Remote Desktop
+windows are their own processes and keep running, unless you tick **Also end
+the open sessions** in the Quit dialog (or use `stop --sessions`).
+
+### Updating
+
+**Update**, next to Quit, gets the latest version from the `main` branch.
+Wayfinder checks main a few seconds after it starts and every 6 hours
+(`git fetch`, which changes none of your files), and the button turns green
+with the number of new commits when there are some. Pressing it checks
+again and lists the new commits; **Update now** runs a fast-forward only
+`git merge` of main, checks that the new version starts, and restarts
+Wayfinder with it (in the background). Open tabs reload by themselves, and
+open terminal windows and tunnels keep running. If the new version doesn't
+start, Wayfinder goes back to the version you had.
+
+Update never overwrites anything. It leaves the copy alone, and says why,
+when:
+
+- the copy is on a branch other than `main`;
+- you changed files Wayfinder tracks (commit them, or `git stash`);
+- the copy has commits of its own that main doesn't have;
+- the folder isn't a `git clone` (a release zip): download the new release
+  instead, as in [docs/INSTALL-OFFLINE.md](docs/INSTALL-OFFLINE.md);
+- git isn't installed, or GitHub can't be reached.
+
+Git never asks for a password here; a repository that needs one shows the
+error instead. The same update by hand: `git pull --ff-only`, then start
+the UI again.
 
 Restarting the UI doesn't open another tab: a Wayfinder tab that is
 already open shows "Wayfinder is not running" while it's stopped, and
@@ -550,6 +612,9 @@ The UI is local and locked down:
   rebinding), and changes must come from the UI's own origin (blocks
   requests from other tabs).
 - A strict Content Security Policy allows only the UI's own script.
+- `stop` and a second `ui --background` reach the running UI with the
+  browser-session key from `<home>/state/ui-session.key` in a header, which
+  a web page can't send. The link they ask for works once, for two minutes.
 - The UI never sees credentials. It calls the same code as the CLI.
 
 ## Terminals and shells

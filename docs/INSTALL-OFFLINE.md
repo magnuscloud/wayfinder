@@ -69,8 +69,12 @@ Open a new PowerShell window, then:
 ```powershell
 cd $HOME\wayfinder
 node wayfinder.cjs version
-node wayfinder.cjs ui
+node wayfinder.cjs ui --background
 ```
+
+`ui --background` keeps the UI running after you close PowerShell, with no
+window. **Quit** at the top right of the UI, or `node wayfinder.cjs stop`,
+stops it. Plain `node wayfinder.cjs ui` runs only while its window is open.
 
 PowerShell's execution policy does not apply: `wayfinder.cjs` is a Node.js
 script, not a PowerShell script. If the laptop's application control blocks
@@ -80,15 +84,17 @@ else from Wayfinder needs an exception.
 ### Optional: a desktop shortcut with the Wayfinder icon
 
 `wayfinder.ico` is in the zip under `docs\brand\`. This makes a "Wayfinder"
-shortcut on your desktop that starts the UI (no admin needed):
+shortcut on your desktop that starts the UI in the background, or opens it
+if it is already running (no admin needed):
 
 ```powershell
 Copy-Item .\docs\brand\wayfinder.ico "$HOME\wayfinder\"
 $desk = [Environment]::GetFolderPath("Desktop")   # also finds a OneDrive desktop
 $s = (New-Object -ComObject WScript.Shell).CreateShortcut("$desk\Wayfinder.lnk")
 $s.TargetPath = "$env:LOCALAPPDATA\Programs\node\node.exe"
-$s.Arguments = "wayfinder.cjs ui"
+$s.Arguments = "wayfinder.cjs ui --background"
 $s.WorkingDirectory = "$HOME\wayfinder"
+$s.WindowStyle = 7                                      # starts minimized
 $s.IconLocation = "$HOME\wayfinder\wayfinder.ico,0"   # the ,0 is required
 $s.Save()
 ```
@@ -153,8 +159,11 @@ and gives a fix for anything that fails.
 
 ## Updating and removing
 
-- **Update**: replace `wayfinder.cjs` with the new release and check its
-  hash. Your client profiles and favorites are kept.
+- **Update**: **Quit** Wayfinder, replace `wayfinder.cjs` with the new
+  release and check its hash, then start it again. Your client profiles and
+  favorites are kept. The UI's **Update** button works only for a copy
+  installed with `git clone`; for a copy from the release zip it says so and
+  changes nothing.
 - **Remove**: delete `wayfinder.cjs` and the `.wayfinder` folder in your
   user folder (client profiles, per-client sign-in folders, kubeconfigs,
   audit log). Wayfinder changes nothing else on the laptop.

@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.42.0";
+const VERSION = "0.43.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3815,7 +3815,17 @@ function createUIHandler(opts) {
   const allowedHosts = new Set([`127.0.0.1:${opts.port}`, `localhost:${opts.port}`]);
   const clientsDir = path.join(opts.home, "clients");
   const favFile = path.join(opts.home, "favorites.json");
-  const tokenOK = (v) => !!opts.token && safeEqual(v || "", opts.token);
+  // One-time links the CLI asks for (a second `ui --background` opens the
+  // running UI in a new browser): valid for two minutes, once.
+  const oneTime = new Map();
+  const takeOneTime = (v) => {
+    for (const [t, until] of oneTime) {
+      if (until < Date.now()) { oneTime.delete(t); continue; }
+      if (safeEqual(v || "", t)) { oneTime.delete(t); return true; }
+    }
+    return false;
+  };
+  const tokenOK = (v) => (!!opts.token && safeEqual(v || "", opts.token)) || takeOneTime(v);
   // The cookie holds the browser-session key, which stays the same across
   // restarts (see loadUiSessionKey) so an open tab keeps working. Without
   // one (tests), the cookie is the launch token itself.
@@ -3823,6 +3833,17 @@ function createUIHandler(opts) {
   const health = makeHealthRunner(opts);
   if (opts.doctorOnStart) setTimeout(() => { health.run().catch(() => {}); }, opts.doctorDelayMs === undefined ? 1500 : opts.doctorDelayMs);
   const cookieOK = (v) => !!cookieValue && safeEqual(v || "", cookieValue);
+  // Quit and Update stop this server (onQuit) or start a new one (restart);
+  // both run after the answer has gone out.
+  const later = (fn) => { if (fn) setTimeout(() => { Promise.resolve().then(fn).catch(() => {}); }, 200); };
+  const updater = opts.updater || null;
+  const updateView = () => (updater ? { ...updater.state, commits: updater.state.commits.slice() }
+    : { kind: "unavailable", message: "Update is not available in this run.", available: false, can: false, current: opts.version || "", commits: [] });
+  if (updater && opts.updateCheckOnStart) {
+    const t1 = setTimeout(() => { updater.check().catch(() => {}); }, opts.updateCheckDelayMs === undefined ? 8000 : opts.updateCheckDelayMs);
+    const t2 = setInterval(() => { updater.check().catch(() => {}); }, UPDATE_CHECK_EVERY_MS);
+    for (const t of [t1, t2]) if (t.unref) t.unref();
+  }
 
   function send(res, code, body, type) {
     res.writeHead(code, { ...SECURITY_HEADERS, "Content-Type": type });
@@ -3866,6 +3887,20 @@ function createUIHandler(opts) {
       if (req.method === "GET" && url.pathname === "/api/identity") {
         return json(res, 200, { app: "wayfinder", pid: process.pid, instance: opts.instance || "", version: opts.version || "" });
       }
+      // The CLI (`stop`, and a second `ui --background`) calls these with the
+      // browser-session key, which only this user can read from the
+      // Wayfinder folder. Browsers send an Origin with every POST and cannot
+      // send this header to another site without a preflight, which fails.
+      if (req.method === "POST" && (url.pathname === "/api/cli/link" || url.pathname === "/api/cli/stop")) {
+        if (req.headers.origin || !cookieValue || !safeEqual(req.headers["x-wayfinder-key"] || "", cookieValue)) return text(res, 403, "forbidden");
+        if (url.pathname === "/api/cli/link") {
+          const t = crypto.randomBytes(32).toString("hex");
+          oneTime.set(t, Date.now() + 120000);
+          return json(res, 200, { path: `/?token=${t}` });
+        }
+        json(res, 200, { ok: true, pid: process.pid });
+        return later(opts.onQuit);
+      }
       // Swap the launch token for a cookie, then drop it from the URL.
       const tok = url.searchParams.get("token");
       if (tok && url.pathname === "/") {
@@ -3888,7 +3923,9 @@ function createUIHandler(opts) {
       // means no new browser tab is needed.
       if (route === "GET /api/ping") {
         if (req.headers["x-wayfinder-tab"] && opts.onTab) opts.onTab();
-        return json(res, 200, { instance: opts.instance || "", version: opts.version || "" });
+        const u = updater ? updater.state : null;
+        return json(res, 200, { instance: opts.instance || "", version: opts.version || "", background: !!opts.background,
+          update: u ? { available: u.available, can: u.can, behind: u.behind, latest: u.latest, kind: u.kind } : null });
       }
       switch (route) {
         case "GET /":
@@ -3927,6 +3964,27 @@ function createUIHandler(opts) {
             const s = endSession(opts.home, body.id, (opts.deps && opts.deps.killTree) || killTree);
             return json(res, 200, { ok: true, message: `Ended ${s.kind.toLowerCase()} to ${s.resource}.` });
           } catch (e) { return json(res, 400, { error: e.message }); }
+        }
+        case "POST /api/quit": {
+          let body;
+          try { body = await readJSON(req); } catch (e) { return json(res, 400, { error: e.message }); }
+          const ended = isObj(body) && body.endSessions === true ? endAllSessions(opts.home, (opts.deps && opts.deps.killTree) || killTree) : { ended: 0, left: 0 };
+          json(res, 200, { ok: true, stopping: !!opts.onQuit, ...ended });
+          return later(opts.onQuit);
+        }
+        case "GET /api/update":
+          return json(res, 200, updateView());
+        case "POST /api/update/check":
+          if (updater) await updater.check();
+          return json(res, 200, updateView());
+        case "POST /api/update/apply": {
+          if (!updater) return json(res, 400, { error: updateView().message });
+          const r = await updater.apply();
+          if (!r.ok) return json(res, 409, { error: r.error, update: updateView() });
+          const restarting = !!opts.restart;
+          json(res, 200, { ...r, restarting, update: updateView(),
+            message: restarting ? `Updated to ${r.to}. Wayfinder is restarting; this page reloads by itself.` : `Updated to ${r.to}. Restart Wayfinder to use it.` });
+          return later(opts.restart);
         }
         case "GET /api/favorites":
           return json(res, 200, loadFavorites(favFile));
@@ -4236,8 +4294,16 @@ const uiLockFile = (home) => path.join(home, "state", "ui.json");
 function writeUiLock(home, opts) {
   try {
     fs.mkdirSync(path.join(home, "state"), { recursive: true });
-    fs.writeFileSync(uiLockFile(home), JSON.stringify({ pid: process.pid, port: opts.port, instance: opts.instance, started: new Date().toISOString() }));
+    fs.writeFileSync(uiLockFile(home), JSON.stringify({ pid: process.pid, port: opts.port, instance: opts.instance, version: opts.version || "",
+      background: !!opts.background, started: new Date().toISOString() }));
   } catch { /* the lock only helps a later launch; the UI works without it */ }
+}
+
+function readUiLock(home) {
+  try {
+    const l = JSON.parse(fs.readFileSync(uiLockFile(home), "utf8"));
+    return isObj(l) && Number.isInteger(l.pid) && Number.isInteger(l.port) ? l : null;
+  } catch { return null; }
 }
 
 function dropUiLock(home, instance) {
@@ -4315,6 +4381,278 @@ function openBrowser(url) {
 }
 
 // ---------------------------------------------------------------------------
+// 6b. Background UI, stop, and updates from main
+//
+// `ui --background` starts the UI as its own process with no window, so it
+// keeps running after the terminal closes. Its output goes to
+// <home>/state/ui.log. `stop`, and a second `ui --background`, talk to it
+// over 127.0.0.1 with the browser-session key in <home>/state/ui-session.key
+// (only this user can read it).
+//
+// Update: a copy installed with `git clone` updates itself from main with a
+// fetch and a fast-forward only. It never overwrites anything: a copy on
+// another branch, with changed files, or with commits of its own is left
+// alone, and the UI says why. A copy from a release zip has no git history;
+// it is updated by downloading the new release.
+// ---------------------------------------------------------------------------
+
+const UPDATE_BRANCH = "main";
+const UPDATE_CHECK_EVERY_MS = 6 * 3600 * 1000;
+// git must never stop to ask for a password: a background UI has no terminal.
+const GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", LC_ALL: "C" };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+
+// The useful line of a failed git command's output.
+function gitError(r) {
+  const lines = String((r && (r.stderr || r.stdout)) || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const line = lines.find((l) => /^(fatal|error):/.test(l)) || lines[lines.length - 1] || `git exited with code ${r && r.code}`;
+  return line.replace(/^(fatal|error):\s*/, "").slice(0, 300);
+}
+
+// Loads the updated file in a new Node.js process, so a broken update is
+// caught before Wayfinder restarts into it.
+function verifyScript(file) {
+  return new Promise((resolve) => {
+    childProcess.execFile(process.execPath, [file, "version"], { timeout: 30000, windowsHide: true }, (err, stdout, stderr) => {
+      const m = /^wayfinder (\S+)/m.exec(String(stdout));
+      if (err || !m) return resolve({ ok: false, error: String(stderr || (err && err.message) || "no version printed").trim().split(/\r?\n/).pop().slice(0, 300) });
+      resolve({ ok: true, version: m[1] });
+    });
+  });
+}
+
+/**
+ * Checks for and applies updates from main.
+ * opts: { runner, file (this script), verify, version }
+ * state.kind: unknown, no-git, not-git, branch, no-remote, offline, current,
+ * available, dirty, diverged, updated or error. state.can is true when
+ * apply() would update.
+ */
+function makeUpdater(opts) {
+  const file = opts.file || __filename;
+  const dir = path.dirname(file);
+  const verify = opts.verify || verifyScript;
+  const current = opts.version || VERSION;
+  const st = { kind: "unknown", message: "", checked: "", checking: false, available: false, can: false,
+    branch: "", remote: "", ahead: 0, behind: 0, current, latest: "", commits: [] };
+  const git = async (args, timeoutMs = 30000) => {
+    const r = await opts.runner.run(GIT_ENV, "git", ["-C", dir, ...args], { timeoutMs });
+    return { ...r, out: String(r.stdout || "").trim() };
+  };
+  const set = (patch) => Object.assign(st, { available: false, can: false, branch: "", remote: "", ahead: 0, behind: 0, latest: "", commits: [],
+    ...patch, current, checked: new Date().toISOString() });
+
+  async function doCheck() {
+    st.checking = true;
+    try {
+      let r;
+      try { r = await git(["ls-files", "--full-name", "--", path.basename(file)]); } catch {
+        return set({ kind: "no-git", message: "git was not found on this laptop, so Wayfinder can't update itself. Install git, or download the latest release and replace wayfinder.cjs." });
+      }
+      if (r.code !== 0 || !r.out) {
+        return set({ kind: "not-git", message: "This copy of Wayfinder wasn't installed with git clone (it may have come from a release zip), so it can't update itself. Download the latest release, check it against SHA256SUMS.txt and replace wayfinder.cjs." });
+      }
+      const rel = r.out.split(/\r?\n/)[0];
+      const branch = (await git(["rev-parse", "--abbrev-ref", "HEAD"])).out;
+      if (branch !== UPDATE_BRANCH) {
+        return set({ kind: "branch", branch, message: branch === "HEAD"
+          ? `This copy isn't on a branch (detached HEAD), so Update leaves it alone. To follow ${UPDATE_BRANCH}: git checkout ${UPDATE_BRANCH}`
+          : `This copy is on branch "${branch}", not ${UPDATE_BRANCH}. Update only follows ${UPDATE_BRANCH}, so it leaves your branch alone. To follow ${UPDATE_BRANCH}: git checkout ${UPDATE_BRANCH}` });
+      }
+      const remote = (await git(["config", "--get", `branch.${UPDATE_BRANCH}.remote`])).out || "origin";
+      const remotes = (await git(["remote"])).out.split(/\s+/).filter(Boolean);
+      if (!/^[A-Za-z0-9._-]+$/.test(remote) || !remotes.includes(remote)) {
+        return set({ kind: "no-remote", branch, message: `This copy has no remote "${remote}" to update from. Add one with git remote add origin <url>.` });
+      }
+      const ref = `refs/remotes/${remote}/${UPDATE_BRANCH}`;
+      const f = await git(["fetch", "--quiet", "--no-tags", remote, `+refs/heads/${UPDATE_BRANCH}:${ref}`], 90000);
+      if (f.code !== 0) return set({ kind: "offline", branch, remote, message: `Could not check ${remote} for updates: ${gitError(f)}` });
+      const [ahead, behind] = (await git(["rev-list", "--left-right", "--count", `HEAD...${ref}`])).out.split(/\s+/).map((n) => Number(n) || 0);
+      const base = { branch, remote, ahead, behind };
+      if (!behind) {
+        return set({ ...base, kind: "current", message: `You have the latest from ${UPDATE_BRANCH}` + (ahead ? `, plus ${plural(ahead, "commit")} of your own.` : ".") });
+      }
+      const log = (await git(["log", "--format=%h%x09%s", "-n", "15", `HEAD..${ref}`])).out;
+      base.commits = log ? log.split(/\r?\n/).map((l) => { const i = l.indexOf("\t"); return { hash: l.slice(0, i), subject: l.slice(i + 1).slice(0, 200) }; }) : [];
+      const m = /const VERSION = "([^"]{1,40})"/.exec((await git(["show", `${ref}:${rel}`])).stdout || "");
+      base.latest = m ? m[1] : "";
+      const news = `${remote}/${UPDATE_BRANCH} has ${plural(behind, "new commit")}`;
+      if (ahead) {
+        return set({ ...base, kind: "diverged", available: true, message: `${news}, but this copy also has ${plural(ahead, "commit")} of its own, so Update can't simply move it forward. Update leaves it alone; merge or rebase by hand.` });
+      }
+      // Not trimmed: each line starts with two status columns, often " M".
+      const files = String((await git(["status", "--porcelain", "--untracked-files=no"])).stdout || "").split(/\r?\n/)
+        .filter((l) => l.trim()).map((l) => l.slice(3).trim());
+      if (files.length) {
+        return set({ ...base, kind: "dirty", available: true, message: `${news}, but you have changed ${files.slice(0, 5).join(", ")}${files.length > 5 ? ` and ${files.length - 5} more` : ""} in this folder. Update won't overwrite your changes: commit them, or set them aside with git stash, then update.` });
+      }
+      return set({ ...base, kind: "available", available: true, can: true, message: `${news}.` });
+    } catch (e) {
+      return set({ kind: "error", message: "Could not check for updates: " + e.message });
+    } finally {
+      st.checking = false;
+    }
+  }
+
+  let running = null;
+  function check() {
+    if (!running) running = doCheck().finally(() => { running = null; });
+    return running;
+  }
+
+  async function apply() {
+    const s = await check();
+    if (!s.can) return { ok: false, error: s.message || "Nothing to update." };
+    const { remote, latest, behind } = s;
+    const old = (await git(["rev-parse", "HEAD"])).out;
+    const merged = await git(["merge", "--ff-only", "--quiet", `refs/remotes/${remote}/${UPDATE_BRANCH}`], 60000);
+    if (merged.code !== 0) { await check(); return { ok: false, error: "git could not update this copy: " + gitError(merged) }; }
+    const v = await verify(file);
+    if (!v.ok) {
+      // Back to where it was. The files had no local changes (checked above).
+      await git(["reset", "--keep", old]);
+      await check();
+      return { ok: false, error: `The new version didn't start (${v.error}), so Wayfinder stayed on ${current}.` };
+    }
+    const to = v.version || latest;
+    set({ kind: "updated", branch: UPDATE_BRANCH, remote, latest: to, message: `Updated to ${to}. Restart Wayfinder to use it.` });
+    return { ok: true, from: current, to, commits: behind };
+  }
+
+  return { state: st, check, apply };
+}
+
+// Starts `ui` as its own process, with no window and its output in logFile.
+// The token goes in the environment, not on the command line, where other
+// users of the machine could read it.
+function spawnUiProcess(args, env, logFile) {
+  fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(logFile, "w", 0o600);
+  try {
+    return childProcess.spawn(process.execPath, args, { detached: true, stdio: ["ignore", fd, fd], windowsHide: true,
+      env: { ...process.env, ...env } });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+const uiLogFile = (home) => path.join(home, "state", "ui.log");
+const uiChildArgs = (home, port, extra = []) => [__filename, "--home", home, "ui", "--detached", "--port", String(port), ...extra];
+
+function tailFile(file, lines = 15) {
+  try { return fs.readFileSync(file, "utf8").trim().split(/\r?\n/).slice(-lines).join("\n"); } catch { return ""; }
+}
+
+// Calls a running UI as the CLI, with the browser-session key. null when it
+// does not answer or refuses.
+function cliRequest(home, port, p) {
+  let key = "";
+  try { key = fs.readFileSync(path.join(home, "state", "ui-session.key"), "utf8").trim(); } catch { return Promise.resolve(null); }
+  return new Promise((resolve) => {
+    const req = http.request({ host: "127.0.0.1", port, method: "POST", path: p, timeout: 5000,
+      headers: { Host: `127.0.0.1:${port}`, "X-Wayfinder-Key": key, "Content-Length": 0 } }, (res) => {
+      let b = "";
+      res.on("data", (c) => { b += c; if (b.length > 4096) req.destroy(); });
+      res.on("end", () => { try { resolve(res.statusCode === 200 ? JSON.parse(b) : null); } catch { resolve(null); } });
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => { req.destroy(); resolve(null); });
+    req.end();
+  });
+}
+
+// The UI that this Wayfinder folder's lock file names, if it is running.
+async function runningUI(home, port) {
+  const lock = readUiLock(home);
+  const p = port || (lock && lock.port) || DEFAULT_PORT;
+  const id = await fetchIdentity(p);
+  if (!id || id.app !== "wayfinder") return { state: "none", port: p, lock };
+  if (!lock || lock.pid !== id.pid || lock.instance !== id.instance || lock.port !== p) return { state: "other", port: p, id, lock };
+  return { state: "ours", port: p, id, lock };
+}
+
+const STOP_HINT = "Stop it with Quit in the UI, or: node wayfinder.cjs stop\n";
+
+async function startBackground(io, home, { port, portSet, browser, fresh }) {
+  // Already running from this folder, same version: open it, don't restart.
+  if (!fresh) {
+    const r = await runningUI(home, portSet ? port : 0);
+    if (r.state === "ours" && (!portSet || r.port === port) && r.id.version === VERSION) {
+      const link = await cliRequest(home, r.port, "/api/cli/link");
+      if (link && typeof link.path === "string") {
+        const url = `http://127.0.0.1:${r.port}${link.path}`;
+        io.out(`Wayfinder ${VERSION} is already running${r.lock.background ? " in the background" : ""} on port ${r.port}.\n`);
+        if (browser && io.openBrowser) { io.openBrowser(url); io.out(`Opened it in your browser. If no tab opened, use this link:\n\n  ${url}\n\n`); }
+        else io.out(`Open it with this link:\n\n  ${url}\n\n`);
+        io.out(STOP_HINT);
+        return 0;
+      }
+    }
+    if (r.state === "ours" && r.id.version !== VERSION) io.out(`Wayfinder ${r.id.version} is running on port ${r.port}; starting ${VERSION} in its place.\n`);
+  }
+  const token = crypto.randomBytes(32).toString("hex");
+  const log = uiLogFile(home);
+  const extra = [...(browser ? [] : ["--no-browser"]), ...(fresh ? ["--new-session"] : [])];
+  let child;
+  try { child = (io.spawnUi || spawnUiProcess)(uiChildArgs(home, port, extra), { WAYFINDER_UI_TOKEN: token }, log); } catch (e) {
+    io.err(`Could not start Wayfinder in the background: ${e.message}\n`);
+    return 1;
+  }
+  let ended = null;
+  child.on("exit", (code) => { ended = `it exited with code ${code}`; });
+  child.on("error", (e) => { ended = e.message; });
+  for (let i = 0; i < 150 && ended === null; i++) {
+    await sleep(100);
+    const id = await fetchIdentity(port);
+    if (id && id.app === "wayfinder" && id.pid === child.pid) {
+      if (child.unref) child.unref();
+      const url = `http://127.0.0.1:${port}/?token=${token}`;
+      io.out(`Wayfinder UI is running in the background on port ${port} (process ${child.pid}). It keeps running after you close this window.\n\n` +
+        (browser ? `It opens in your browser. If no tab opens, use this link:\n\n  ${url}\n\n` : `Open it with this link:\n\n  ${url}\n\n`) +
+        STOP_HINT + `Its log: ${log}\n`);
+      return 0;
+    }
+  }
+  const tail = tailFile(log);
+  io.err(`Wayfinder did not start in the background (${ended || "it did not answer within 15 seconds"}).${tail ? "\n\n" + tail : ""}\n\nIts log: ${log}\n`);
+  return 1;
+}
+
+// Stops the UI this Wayfinder folder started. Asks it to quit; if it does
+// not answer, ends its process (proven to be ours, as in stopPreviousUI).
+async function stopUI(home, port) {
+  const r = await runningUI(home, port);
+  if (r.state === "none") {
+    if (r.lock && r.lock.port === r.port) { try { fs.unlinkSync(uiLockFile(home)); } catch { /* gone */ } }
+    return r;
+  }
+  if (r.state === "other") return r;
+  if (!await cliRequest(home, r.port, "/api/cli/stop")) {
+    try { process.kill(r.id.pid, "SIGTERM"); } catch { /* gone */ }
+  }
+  for (let i = 0; i < 60; i++) {
+    await sleep(150);
+    if (!await fetchIdentity(r.port)) {
+      dropUiLock(home, r.id.instance);
+      return { ...r, state: "stopped" };
+    }
+  }
+  return { ...r, state: "stuck" };
+}
+
+// Ends every session this side can end (see endSession). Returns counts.
+function endAllSessions(home, kill = killTree) {
+  let ended = 0;
+  let left = 0;
+  for (const s of listSessions(home)) {
+    if (!s.endable) { left++; continue; }
+    try { endSession(home, s.id, kill); ended++; } catch { left++; }
+  }
+  return { ended, left };
+}
+
+// ---------------------------------------------------------------------------
 // 7. Local web UI page
 // ---------------------------------------------------------------------------
 
@@ -4340,6 +4678,8 @@ const UI_HTML = `<!DOCTYPE html>
   <span id="signin-status" class="signin-status"></span>
   <button id="signin" class="btn" hidden>Sign in</button>
   <button id="doctor-account" class="btn">Run doctor</button>
+  <button id="update" class="btn update-btn" title="Check for a newer Wayfinder on main">Update</button>
+  <button id="quit" class="btn quit-btn" title="Stop Wayfinder on this laptop">Quit</button>
 </header>
 <div id="toast" class="toast" hidden role="status"></div>
 <div id="conn-banner" class="conn-banner" hidden role="status"></div>
@@ -4528,6 +4868,20 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .seg-btn.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .list-tools { display: flex; justify-content: flex-end; margin: -4px 0 -10px; }
 .form-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.update-btn { margin-left: auto; }
+.update-btn.has-update { background: #34d399; border-color: #34d399; color: #0f3d3e; font-weight: 600; }
+.update-btn.has-update:hover:not(:disabled) { color: #0f3d3e; border-color: #fff; }
+.quit-btn { background: transparent; color: #fff; border-color: #2f6a6b; }
+.quit-btn:hover:not(:disabled) { border-color: #fff; color: #fff; }
+.update-list { margin: 0 0 12px; padding-left: 18px; max-height: 220px; overflow: auto; }
+.update-list li { margin: 2px 0; }
+.update-list code { color: var(--muted); margin-right: 8px; }
+.check-row { display: flex; gap: 8px; align-items: flex-start; margin: 4px 0 8px; cursor: pointer; }
+.check-row input { margin-top: 3px; }
+.stopped { max-width: 560px; margin: 12vh auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 28px 30px; }
+.stopped h1 { margin-bottom: 10px; }
+.stopped p { color: var(--muted); }
+.stopped code { display: block; background: var(--bg); border: 1px solid var(--line); padding: 8px 10px; border-radius: 6px; margin: 8px 0 14px; color: var(--text); }
 .conn-banner { position: fixed; top: 0; left: 0; right: 0; z-index: 30; background: #c27c0e; color: #fff; font-weight: 600; padding: 8px 16px; text-align: center; }
 .ssm-flag { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em;
   padding: 1px 6px; border-radius: 8px; vertical-align: 2px; background: #eef0f4; color: var(--muted); cursor: help; }
@@ -7187,18 +7541,25 @@ function uiBrowserApp() {
   });
   $("signin").addEventListener("click", signIn);
   $("demo-toggle").addEventListener("click", () => setDemo(!state.demo));
-  setInterval(() => { if (!document.hidden) { refreshSessions(); pollHealth(); } }, 5000);
+  setInterval(() => { if (!document.hidden && !stopped) { refreshSessions(); pollHealth(); } }, 5000);
   // Keeps in touch with the server: shows a banner while it is stopped and
   // reloads the page when it is started again (it then answers with a new
   // instance id). Checks even in a background tab, so a restarted server
   // finds this tab instead of opening a new one.
   let instance = "";
+  // Set by Quit: this page then shows that Wayfinder stopped, and stops asking.
+  let stopped = false;
+  // Set by Update while the new version starts.
+  let restartAt = 0;
   async function ping() {
+    if (stopped) return;
     let r;
     try { r = await fetch("/api/ping", { headers: { "X-Wayfinder-Tab": "1" }, cache: "no-store" }); } catch { r = null; }
+    if (stopped) return;
     const banner = $("conn-banner");
     if (!r) {
-      banner.textContent = "Wayfinder is not running. Start it again (node wayfinder.cjs ui) and this tab reconnects by itself.";
+      banner.textContent = restartAt ? "Wayfinder is restarting with the update. This page reloads by itself."
+        : "Wayfinder is not running. Start it again (your Wayfinder shortcut, or node wayfinder.cjs ui --background) and this tab reconnects by itself.";
       banner.hidden = false;
       return;
     }
@@ -7212,7 +7573,96 @@ function uiBrowserApp() {
     if (instance && got.instance && got.instance !== instance) return location.reload();
     if (got.instance) instance = got.instance;
     banner.hidden = true;
+    if (got.update !== undefined) showUpdate(got.update);
+    if (restartAt && Date.now() - restartAt > 25000) {
+      restartAt = 0;
+      toast("Wayfinder was updated but did not restart, so it still runs the old version. Quit and start it again; if that fails, see state/ui.log in the Wayfinder folder.", true);
+    }
   }
+
+  // Update (top bar): shows when main has newer commits; updates this copy
+  // with git and restarts Wayfinder. The server checks main now and then;
+  // pressing Update checks again first.
+  let updateSeen = "";
+  function showUpdate(u) {
+    const sig = JSON.stringify(u || null);
+    if (sig === updateSeen) return;
+    updateSeen = sig;
+    const b = $("update");
+    const has = !!(u && u.available);
+    b.classList.toggle("has-update", has);
+    b.textContent = has ? "Update" + (u.behind ? " (" + u.behind + " new)" : "") : "Update";
+    b.title = has ? "A newer Wayfinder is on main" + (u.latest ? ": " + u.latest : "") : "Check for a newer Wayfinder on main";
+  }
+
+  async function openUpdate() {
+    const b = $("update");
+    const label = b.textContent;
+    b.disabled = true;
+    b.textContent = "Checking...";
+    let u;
+    try { u = await api("/api/update/check", { method: "POST" }); } catch (e) {
+      b.disabled = false;
+      b.textContent = label;
+      return toast("Could not check for updates: " + e.message, true);
+    }
+    b.disabled = false;
+    updateSeen = "";
+    showUpdate({ available: u.available, can: u.can, behind: u.behind, latest: u.latest, kind: u.kind });
+    const body = el("div", {});
+    if (u.commits && u.commits.length) {
+      body.append(el("ul", { class: "update-list" }, ...u.commits.map((c) => el("li", {}, el("code", {}, c.hash), c.subject))));
+      if (u.behind > u.commits.length) body.append(el("p", {}, "And " + (u.behind - u.commits.length) + " more."));
+    }
+    const to = u.latest && u.latest !== u.current ? " to " + u.latest : "";
+    const title = u.can ? "Update Wayfinder" + to + "?" : u.kind === "current" ? "Wayfinder is up to date"
+      : u.kind === "updated" ? "Wayfinder was updated" : u.available ? "An update is on main" : "Update isn't available here";
+    const text = u.can ? u.message + " Update gets them from main and restarts Wayfinder (" + u.current + to + "). Open terminal windows and tunnels keep running."
+      : (u.kind === "current" ? "This is Wayfinder " + u.current + ". " : "") + u.message;
+    modal({ title, text, body, noOk: !u.can, okLabel: "Update now", onOk: async () => {
+      $("modal-ok").textContent = "Updating...";
+      const out = await api("/api/update/apply", { method: "POST" });
+      toast(out.message);
+      updateSeen = "";
+      showUpdate(out.update);
+      if (out.restarting) restartAt = Date.now();
+    } });
+  }
+
+  // Quit (top bar): stops the Wayfinder server. Terminal windows and tunnels
+  // are their own processes and keep running unless the box is ticked.
+  function openQuit() {
+    const open = (state.sessions || []).filter((s) => s.endable);
+    let box = null;
+    const body = el("div", {});
+    if (open.length) {
+      box = el("input", { type: "checkbox" });
+      const names = open.slice(0, 4).map((s) => s.resource).join(", ") + (open.length > 4 ? " and " + (open.length - 4) + " more" : "");
+      body.append(el("label", { class: "check-row" }, box,
+        el("span", {}, "Also end " + (open.length === 1 ? "the open session" : "the " + open.length + " open sessions") + " (" + names + "). This closes " + (open.length === 1 ? "its window and any tunnel." : "their windows and tunnels."))));
+    }
+    modal({ title: "Quit Wayfinder?", body, okLabel: "Quit",
+      text: "This stops Wayfinder on this laptop." + (open.length ? " Open terminal windows and tunnels keep running unless you tick the box." : ""),
+      onOk: async () => {
+        const out = await api("/api/quit", { method: "POST", body: { endSessions: !!(box && box.checked) } });
+        showStopped(out);
+      } });
+  }
+
+  function showStopped(out) {
+    stopped = true;
+    const ended = out.ended ? "Ended " + out.ended + " session" + (out.ended === 1 ? "" : "s") + ". " : "";
+    const left = out.left ? out.left + " session" + (out.left === 1 ? " runs" : "s run") + " on the other side (Windows or WSL); close " + (out.left === 1 ? "its window" : "their windows") + " there. " : "";
+    document.title = "Wayfinder (stopped)";
+    document.body.replaceChildren(el("div", { class: "stopped", role: "status" },
+      el("h1", {}, "Wayfinder has stopped"),
+      el("p", {}, ended + left + "You can close this tab."),
+      el("p", {}, "To start it again, use your Wayfinder shortcut, or run this in the Wayfinder folder:"),
+      el("code", {}, "node wayfinder.cjs ui --background")));
+  }
+
+  $("update").addEventListener("click", openUpdate);
+  $("quit").addEventListener("click", openQuit);
   ping();
   setInterval(ping, 1500);
   $("demo-exit").addEventListener("click", () => setDemo(false));
@@ -7246,7 +7696,11 @@ Commands:
   list [account]                   Show accounts and resources from your client files
   doctor [--json] <account> [resource]
                                    Check every step of the connection path
-  ui [--port ${DEFAULT_PORT}] [--no-browser] [--new-session]  Start the local web UI on 127.0.0.1
+  ui [--port ${DEFAULT_PORT}] [--no-browser] [--new-session] [--background]
+                                   Start the local web UI on 127.0.0.1. --background runs it with
+                                   no window, so it keeps running after you close the terminal
+  stop [--sessions]                Stop the UI (Quit in the UI does the same); --sessions also
+                                   ends every open shell, tunnel and kubectl session
   settings [terminal|shell|wsl-distro|kube-prompt|wt-window <choice>]
                                    Show or set the terminal window Connect opens, the shell kube opens,
                                    and (Windows) the WSL distribution for the wsl shell
@@ -7461,31 +7915,56 @@ async function main(argv, io) {
 
     case "ui": {
       let port = DEFAULT_PORT;
+      let portSet = false;
       let browser = true;
       let fresh = false;
+      let background = false;
+      // --detached is internal: the process `ui --background` starts.
+      let detached = false;
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
         if (a === "--no-browser" || a === "--no-open") browser = false;
         else if (a === "--new-session") fresh = true;
-        else if (a === "--port") port = Number(args[++i]);
-        else if (a.startsWith("--port=")) port = Number(a.slice(7));
-        else { io.err("usage: node wayfinder.cjs ui [--port 9000] [--no-browser] [--new-session]\n"); return 2; }
+        else if (a === "--background" || a === "-b") background = true;
+        else if (a === "--detached") detached = true;
+        else if (a === "--port") { port = Number(args[++i]); portSet = true; }
+        else if (a.startsWith("--port=")) { port = Number(a.slice(7)); portSet = true; }
+        else { io.err("usage: node wayfinder.cjs ui [--port 9000] [--no-browser] [--new-session] [--background]\n"); return 2; }
       }
       if (!Number.isInteger(port) || port < 1 || port > 65535) { io.err("--port must be between 1 and 65535\n"); return 2; }
-      const token = crypto.randomBytes(32).toString("hex");
+      if (background && !detached) return startBackground(io, home(), { port, portSet, browser, fresh });
+      // A detached UI gets its link's token from the process that started it
+      // (which prints the link), and keeps it out of its log and its children.
+      let token = crypto.randomBytes(32).toString("hex");
+      if (detached && /^[0-9a-f]{64}$/.test(io.getenv("WAYFINDER_UI_TOKEN") || "")) token = io.getenv("WAYFINDER_UI_TOKEN");
+      if (detached) delete process.env.WAYFINDER_UI_TOKEN;
       let server;
       let tabSeen = false;
+      const h = home();
+      // Quit (UI or `stop`) closes the server, which ends this command.
+      const onQuit = () => { if (server) { server.close(); if (server.closeAllConnections) server.closeAllConnections(); } };
+      // After an update: start the new version with no window. It replaces
+      // this process (see stopPreviousUI); if it fails to start, this one
+      // keeps running.
+      const restart = () => {
+        const child = (io.spawnUi || spawnUiProcess)(uiChildArgs(h, port, ["--no-browser"]), {}, uiLogFile(h));
+        child.on("error", () => {});
+        if (child.unref) child.unref();
+      };
       try {
-        const session = loadUiSessionKey(home(), fresh);
+        const session = loadUiSessionKey(h, fresh);
         server = await startUI({ port, token, session, instance: crypto.randomBytes(8).toString("hex"), onTab: () => { tabSeen = true; },
-          doctorOnStart: loadSettings(home()).doctor_on_start !== false,
-          home: home(), deps: deps(), version: VERSION }, io.noReplace ? null : (m) => io.out(m));
+          doctorOnStart: loadSettings(h).doctor_on_start !== false, background: detached, onQuit, restart,
+          updater: io.updater === undefined ? makeUpdater({ runner: deps().runner, version: VERSION }) : io.updater,
+          updateCheckOnStart: io.updateCheckOnStart !== false,
+          home: h, deps: deps(), version: VERSION }, io.noReplace ? null : (m) => io.out(m));
       } catch (e) {
         io.err(e.message + "\n");
         return 1;
       }
       const url = `http://127.0.0.1:${port}/?token=${token}`;
-      io.out(`Wayfinder UI is running. Open this link (it works only while this window is open):\n\n  ${url}\n\nPress Ctrl+C to stop.\n`);
+      if (detached) io.out(`${new Date().toISOString()} Wayfinder ${VERSION} UI started in the background on port ${port} (process ${process.pid}).\n`);
+      else io.out(`Wayfinder UI is running. Open this link (it works only while this window is open):\n\n  ${url}\n\nPress Ctrl+C or Quit in the UI to stop. To keep it running without this window: node wayfinder.cjs ui --background\n`);
       // A Wayfinder tab that was open before the restart reconnects and
       // reloads by itself within a couple of seconds; open a new tab only
       // if none does.
@@ -7496,7 +7975,43 @@ async function main(argv, io) {
         }, io.reconnectWaitMs === undefined ? 3500 : io.reconnectWaitMs);
       }
       if (io.onServer) io.onServer(server, url);
-      return new Promise((resolve) => server.on("close", () => resolve(0)));
+      return new Promise((resolve) => server.on("close", () => {
+        if (detached) io.out(`${new Date().toISOString()} Wayfinder UI stopped.\n`);
+        resolve(0);
+      }));
+    }
+
+    case "stop": {
+      let endSessions = false;
+      let port = 0;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--sessions") endSessions = true;
+        else if (a === "--port") port = Number(args[++i]);
+        else if (a.startsWith("--port=")) port = Number(a.slice(7));
+        else { io.err("usage: node wayfinder.cjs stop [--sessions] [--port 9000]\n"); return 2; }
+      }
+      if (port && (!Number.isInteger(port) || port < 1 || port > 65535)) { io.err("--port must be between 1 and 65535\n"); return 2; }
+      const h = home();
+      const r = await stopUI(h, port);
+      let code = 0;
+      if (r.state === "stopped") io.out(`Stopped the Wayfinder UI on port ${r.port} (process ${r.id.pid}).\n`);
+      else if (r.state === "none") io.out(`The Wayfinder UI is not running${port ? ` on port ${port}` : ""}.\n`);
+      else if (r.state === "other") {
+        io.err(`The Wayfinder UI on port ${r.port} was started from another Wayfinder folder, so it was left running. Stop it with Quit in its UI, or run stop with that folder's --home.\n`);
+        code = 1;
+      } else {
+        io.err(`The Wayfinder UI on port ${r.port} (process ${r.id.pid}) did not stop. End node.exe with that process ID in Task Manager (or: kill ${r.id.pid}).\n`);
+        code = 1;
+      }
+      if (endSessions) {
+        const e = endAllSessions(h, io.killTree || killTree);
+        io.out(`Ended ${plural(e.ended, "session")}.${e.left ? ` ${plural(e.left, "session")} run on the other side (Windows or WSL); close ${e.left === 1 ? "its window" : "their windows"} there.` : ""}\n`);
+      } else {
+        const open = listSessions(h).length;
+        if (open) io.out(`${plural(open, "session")} (shells, tunnels, kubectl) ${open === 1 ? "is" : "are"} still open in ${open === 1 ? "its own window" : "their own windows"}. To end them too: node wayfinder.cjs stop --sessions\n`);
+      }
+      return code;
     }
 
     case "settings": {
@@ -7656,6 +8171,7 @@ module.exports = {
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, checkGroups, groupsInUse, rememberGroups, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
   findByNameTags, pickByNameTag, resolveInstance, searchInstances, listSsmInstances, searchClusters,
+  makeUpdater, readUiLock,
 };
 
 if (require.main === module) {
