@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.43.0";
+const VERSION = "0.43.1";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -7494,7 +7494,7 @@ function uiBrowserApp() {
       if (settings) state.doctorOnStart = settings.settings.doctor_on_start !== false;
       healthSeen = "";
       pollHealth();
-      $("version").textContent = data.version || "";
+      $("version").textContent = data.version ? "v" + data.version : "";
       showError("");
       if (state.health === state.lastDemoHealth) state.health = {};
       state.clients = data.clients;
