@@ -22,13 +22,16 @@ No inbound ports, public IPs, SSH keys or VPNs are needed on your side.
   only temporary STS credentials are accepted.
 - Write database passwords or tokens to disk: they go to the clipboard
   unless the engineer asks to print them.
-- Send data anywhere except your clouds' own APIs. No telemetry, no update
-  checks, no third-party services.
+- Send data anywhere except your clouds' own APIs, and, for a copy
+  installed with `git clone`, the Git repository it was cloned from (see
+  Updates below). No telemetry and no third-party services.
 - Change the engineer's own cloud settings (`~/.aws`, `~/.azure`,
   `~/.config/gcloud`, `~/.kube/config`).
 
-**What it stores** (in `.wayfinder` in the engineer's user folder, readable
-only by them):
+**What it stores** (in `.wayfinder` in the engineer's user folder. On macOS
+and Linux its files are created readable only by the engineer. Windows has
+no such file modes, so there the folder has the access of the user folder it
+sits in, which by default only the engineer and administrators can read):
 - Client profiles: account IDs, resource names and endpoints. No secrets.
 - A separate sign-in folder per client, so one client's session can never
   be used for another, and credentials from the engineer's shell are
@@ -39,8 +42,15 @@ only by them):
 
 **Controls**
 - Accounts marked `prod` need a reason or ticket for every connection, and
-  it is recorded in the audit log. Your cloud's own logs (CloudTrail, Azure
-  Activity Log and Bastion logs, Cloud Audit Logs) record every session.
+  it is recorded in the audit log. There is no flag to skip it: the UI hands
+  the reason to the terminal it opens in a one-time ticket (valid 5 minutes,
+  for that account, resource and action only). On AWS the reason is also
+  sent with the SSM session (`start-session --reason`), so CloudTrail
+  records it. Your cloud's own logs (CloudTrail, Azure Activity Log and
+  Bastion logs, Cloud Audit Logs) record every session.
+- Client files are checked before use: values with line breaks or other
+  control characters are refused, so a profile can't add settings to the
+  AWS configuration Wayfinder writes.
 - Access is whatever your IAM grants the engineer's identity. Wayfinder
   adds no permissions and works with read-only roles plus the session
   permissions below.
@@ -74,6 +84,14 @@ only by them):
   firewall must allow `35.235.240.0/20` (IAP) on port 22 or 3389.
 - Private resources (database and cluster endpoints) over your private
   network, if not tunnelled.
+
+**Updates.** A copy installed with `git clone` checks its Git repository
+(usually GitHub) a few seconds after the UI starts and every 6 hours, with
+`git fetch`. It installs only a release tag signed with an SSH key listed in
+`release-signers` in the copy already installed, never the latest
+unreleased commits, and only when the engineer presses Update. Set
+`WAYFINDER_UPDATES=off` (or `settings updates off`) and it makes no checks
+at all; a copy from the release zip never checks.
 
 **Verifying the file.** Each release publishes `SHA256SUMS.txt`.
 `node wayfinder.cjs version` prints the running file's SHA-256 so it can be
