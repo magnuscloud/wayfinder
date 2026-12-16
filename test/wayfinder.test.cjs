@@ -3221,3 +3221,201 @@ test("a cluster that cannot be described is left out of the merge and reported",
   assert.match(r.err, /Merged kubeconfig: left out eks-main \(could not describe cluster/);
   assert.equal(fs.existsSync(path.join(home, "kubeconfigs", "merged", "acme.yaml")), false);
 });
+
+// ---------- sign out ----------
+
+const sha1 = (s) => require("node:crypto").createHash("sha1").update(s).digest("hex");
+// A laptop user folder with this client's SSO token and cached role
+// credentials, next to the engineer's own SSO sign-in.
+function ssoUserHome() {
+  const user = tmp();
+  const sso = path.join(user, ".aws", "sso", "cache");
+  const cli = path.join(user, ".aws", "cli", "cache");
+  fs.mkdirSync(sso, { recursive: true });
+  fs.mkdirSync(cli, { recursive: true });
+  const token = path.join(sso, sha1("wayfinder-acme") + ".json");
+  fs.writeFileSync(token, JSON.stringify({ startUrl: "https://acme.awsapps.com/start", region: "ap-south-1", accessToken: "acme-token" }));
+  const role = (id, r) => path.join(cli, sha1(JSON.stringify({ accountId: id, roleName: r, sessionName: "wayfinder-acme" })) + ".json");
+  const roles = [role("222222222222", "ReadOnlyEngineer"), role("111111111111", "DeveloperAccess")];
+  for (const f of roles) fs.writeFileSync(f, JSON.stringify({ ProviderType: "sso", Credentials: {} }));
+  const own = [path.join(sso, sha1("my-own-sso") + ".json"), path.join(cli, "0123abcd.json"), path.join(user, ".aws", "config")];
+  for (const f of own) fs.writeFileSync(f, "mine");
+  return { user, token, roles, own };
+}
+
+function mixedHome() {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, "clients"));
+  fs.writeFileSync(path.join(home, "clients", "acme.yaml"), MIXED);
+  return home;
+}
+
+test("logout: AWS SSO signs out only this client's session, ends its sessions, removes pasted keys", async () => {
+  const home = mixedHome();
+  const u = ssoUserHome();
+  const c = w.parseClient(MIXED);
+  w.writeStsCredentials(home, c, c.accounts[2], { AWS_ACCESS_KEY_ID: KEY, AWS_SECRET_ACCESS_KEY: SECRET, AWS_SESSION_TOKEN: TOKEN_STS });
+  // Open sessions: one for acme, one for another client.
+  const dir = path.join(home, "state", "sessions");
+  fs.mkdirSync(dir, { recursive: true });
+  const rec = (id, client) => fs.writeFileSync(path.join(dir, id + ".json"), JSON.stringify({ id, pid: process.pid, client, kind: "Shell", resource: "web-01", platform: process.platform, wsl: false, started: "2026-01-01" }));
+  rec("s-acme", "acme");
+  rec("s-other", "globex");
+  const killed = [];
+  let seen = null;
+  const runner = fakeRunner([]);
+  runner.run = async (env, name, args) => {
+    const line = [name, ...args].join(" ");
+    runner.calls.push({ line, env });
+    if (line === "aws sso logout") {
+      // The AWS CLI sees a user folder with only this client's token.
+      seen = {
+        home: env.HOME, profile: env.USERPROFILE,
+        sso: fs.readdirSync(path.join(env.HOME, ".aws", "sso", "cache")),
+        cli: fs.readdirSync(path.join(env.HOME, ".aws", "cli", "cache")).sort(),
+        token: fs.readFileSync(path.join(env.HOME, ".aws", "sso", "cache", path.basename(u.token)), "utf8"),
+      };
+      return { stdout: "", stderr: "", code: 0 };
+    }
+    throw new Error("unexpected " + line);
+  };
+  const r = await cli(["logout", "acme"], home, { runner, homedir: () => u.user, killTree: (pid) => killed.push(pid) });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(runner.calls.map((x) => x.line), ["aws sso logout"]);
+  assert.equal(seen.home, seen.profile);
+  assert.ok(seen.home.startsWith(path.join(home, "state", "acme", "aws")));
+  assert.deepEqual(seen.sso, [path.basename(u.token)]);
+  assert.deepEqual(seen.cli, u.roles.map((f) => path.basename(f)).sort());
+  assert.match(seen.token, /acme-token/);
+  assert.equal(fs.existsSync(seen.home), false);
+  // This client's sign-in is gone; the engineer's own files are not touched.
+  for (const f of [u.token, ...u.roles]) assert.equal(fs.existsSync(f), false, f);
+  for (const f of u.own) assert.equal(fs.readFileSync(f, "utf8"), "mine");
+  assert.equal(fs.existsSync(path.join(home, "state", "acme", "aws", "credentials")), false);
+  assert.ok(fs.existsSync(path.join(home, "state", "acme", "aws", "config")));
+  // Only acme's session was ended.
+  assert.deepEqual(killed, [process.pid]);
+  assert.equal(fs.existsSync(path.join(dir, "s-acme.json")), false);
+  assert.ok(fs.existsSync(path.join(dir, "s-other.json")));
+  assert.match(r.out, /Ended 1 open session\./);
+  assert.match(r.out, /AWS SSO \(https:\/\/acme\.awsapps\.com\/start\): signed out; AWS ended the session\./);
+  assert.match(r.out, /AWS keys pasted for acme-vendor: removed from this laptop \(acme-vendor\)\. AWS can't end pasted keys early/);
+  assert.match(r.out, /Done\. Sign in again with: node wayfinder\.cjs login acme/);
+  const audit = w.readAudit(home, 5);
+  assert.equal(audit[0].action, "logout");
+  assert.equal(audit[0].client, "acme");
+  assert.equal(audit[0].sessions_ended, 1);
+  assert.deepEqual(audit[0].signed_out, ["AWS SSO (https://acme.awsapps.com/start)", "AWS keys pasted for acme-vendor"]);
+  // Signed out now; a second sign out has nothing to do and runs no tool.
+  const again = await cli(["logout", "acme"], home, { runner: fakeRunner([]), homedir: () => u.user });
+  assert.equal(again.code, 0, again.err);
+  assert.equal(again.runner.calls.length, 0);
+  assert.match(again.out, /AWS SSO \(https:\/\/acme\.awsapps\.com\/start\): not signed in\./);
+  assert.match(again.out, /AWS keys pasted for acme-vendor: not signed in\./);
+});
+
+test("logout: without the AWS CLI the SSO token is still removed from the laptop", async () => {
+  const home = mixedHome();
+  const u = ssoUserHome();
+  const runner = fakeRunner([]);
+  runner.run = async () => { throw new Error("aws not found"); };
+  const r = await cli(["logout", "acme-dev"], home, { runner, homedir: () => u.user });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /acme-dev is an account of acme\. Sign out covers the whole client/);
+  assert.match(r.out, /removed from this laptop, but AWS was not told to end it \(AWS CLI not found\)\. It ends by itself/);
+  for (const f of [u.token, ...u.roles]) assert.equal(fs.existsSync(f), false);
+  for (const f of u.own) assert.ok(fs.existsSync(f));
+  assert.deepEqual(fs.readdirSync(path.join(home, "state", "acme", "aws")).filter((n) => n.startsWith("signout-")), []);
+});
+
+test("logout: Azure and Google sign out in the client's own folders only", async () => {
+  const home = multiHome();
+  const user = tmp();
+  const mine = [path.join(user, ".azure", "msal_token_cache.json"), path.join(user, ".config", "gcloud", "credentials.db")];
+  for (const f of mine) { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, "mine"); }
+  const az = path.join(home, "state", "globex", "azure");
+  const gc = path.join(home, "state", "globex", "gcloud");
+  fs.mkdirSync(az, { recursive: true });
+  fs.mkdirSync(path.join(gc, "legacy_credentials", "dev@globex.com"), { recursive: true });
+  fs.writeFileSync(path.join(az, "msal_token_cache.json"), "{}");
+  fs.writeFileSync(path.join(az, "azureProfile.json"), "﻿" + JSON.stringify({ subscriptions: [{ id: "x" }] }));
+  fs.writeFileSync(path.join(gc, "credentials.db"), "x");
+  fs.writeFileSync(path.join(gc, "access_tokens.db"), "x");
+  const runner = cloudRunner([["az account clear", {}], ["gcloud auth revoke --all --quiet", { stderr: "Revoked credentials:\n - dev@globex.com" }]]);
+  const r = await cli(["logout", "globex"], home, { runner, homedir: () => user });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(runner.calls.map((x) => x.line), ["az account clear", "gcloud auth revoke --all --quiet"]);
+  assert.equal(runner.calls[0].env.AZURE_CONFIG_DIR, az);
+  assert.equal(runner.calls[1].env.CLOUDSDK_CONFIG, gc);
+  for (const f of ["msal_token_cache.json"]) assert.equal(fs.existsSync(path.join(az, f)), false);
+  for (const f of ["credentials.db", "access_tokens.db", "legacy_credentials"]) assert.equal(fs.existsSync(path.join(gc, f)), false);
+  for (const f of mine) assert.equal(fs.readFileSync(f, "utf8"), "mine");
+  assert.match(r.out, /Azure: signed out\./);
+  assert.match(r.out, /Google Cloud: signed out; Google revoked the sign-in\./);
+  // Nothing signed in: no tool runs.
+  const again = await cli(["logout", "globex"], home, { runner: cloudRunner(), homedir: () => user });
+  assert.equal(again.runner.calls.length, 0);
+  assert.match(again.out, /Azure: not signed in\.\nGoogle Cloud: not signed in\./);
+});
+
+test("logout: a failing az still removes the saved sign-in", async () => {
+  const home = multiHome();
+  const az = path.join(home, "state", "globex", "azure");
+  fs.mkdirSync(az, { recursive: true });
+  fs.writeFileSync(path.join(az, "azureProfile.json"), JSON.stringify({ subscriptions: [{ id: "x" }] }));
+  const runner = cloudRunner([["az account clear", { code: 1, stderr: "ERROR: something broke" }]]);
+  const r = await cli(["logout", "globex"], home, { runner, homedir: () => tmp() });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Azure: removed the saved sign-in from this laptop, but az could not sign out \(ERROR: something broke\)\./);
+  assert.equal(fs.existsSync(path.join(az, "azureProfile.json")), false);
+});
+
+test("logout: Oracle Cloud session files go, the CLI settings stay", async () => {
+  const home = ociHome();
+  const oci = path.join(home, "state", "globex", "oci");
+  fs.mkdirSync(path.join(oci, "sessions", "wf-globexcorp"), { recursive: true });
+  for (const f of ["config", "oci_cli_rc", "wf-globexcorp.signed-in", "wf-globexcorp.refreshed", "sessions/wf-globexcorp/token", "sessions/wf-globexcorp/oci_api_key.pem"]) fs.writeFileSync(path.join(oci, f), "x");
+  const r = await cli(["logout", "globex"], home, { runner: ociRunner(), homedir: () => tmp() });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(fs.readdirSync(oci), ["oci_cli_rc"]);
+  assert.match(r.out, /Oracle Cloud: removed the session token and its key from this laptop\./);
+  assert.equal(r.runner.calls.filter((x) => x.line.startsWith("oci")).length, 0);
+});
+
+test("logout: usage and unknown names", async () => {
+  const home = cliHome();
+  let r = await cli(["logout"], home);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /usage: node wayfinder\.cjs logout <client>/);
+  r = await cli(["logout", "acme", "--all"], home);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /unknown option --all/);
+  r = await cli(["logout", "nope"], home);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /no client or account named "nope"/);
+  assert.match(w.main.toString(), /case "logout"/);
+});
+
+test("ui: Sign out ends the client's sessions and signs out; needs the UI's origin", () => withQuitUI({}, async ({ req, home, signedIn }) => {
+  assert.equal((await req("POST", "/api/logout", { Cookie: signedIn.Cookie }, { client: "acme" })).status, 403);
+  let r = await req("POST", "/api/logout", signedIn, { client: "nope" });
+  assert.equal(r.status, 404);
+  assert.equal((await req("POST", "/api/logout", signedIn, {})).status, 400);
+  const dir = path.join(home, "state", "sessions");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "s1.json"), JSON.stringify({ id: "s1", pid: process.pid, client: "acme", kind: "Shell", resource: "web-01", platform: process.platform, wsl: false, started: "2026-01-01" }));
+  r = await req("POST", "/api/logout", signedIn, { client: "acme" });
+  assert.equal(r.status, 200);
+  const body = JSON.parse(r.body);
+  assert.equal(body.ok, true);
+  assert.equal(body.ended, 1);
+  assert.match(body.message, /Ended 1 open session\./);
+  assert.equal(fs.existsSync(path.join(dir, "s1.json")), false);
+  assert.equal(w.readAudit(home, 1)[0].via, "ui");
+}));
+
+test("ui: Sign out buttons on the client list, the client page and the overview", () => {
+  assert.match(w.UI_SCRIPT, /function clientSignOut\(c\)/);
+  assert.equal((w.UI_SCRIPT.match(/onclick: \(\) => clientSignOut\(c\) \}, "Sign out"\)/g) || []).length, 3);
+  assert.match(w.UI_SCRIPT, /api\("\/api\/logout"/);
+});

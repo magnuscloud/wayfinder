@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.45.0";
+const VERSION = "0.46.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2562,6 +2562,196 @@ async function loginCloud(deps, io, client, account, opts = {}) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Sign out
+//
+// `logout <client>` and the UI's Sign out button end the client's open
+// sessions, then remove every sign-in Wayfinder made for that client:
+//  - AWS SSO: the client's SSO token in ~/.aws/sso/cache (the file named
+//    after its sso-session, wayfinder-<client>) and the role credentials the
+//    AWS CLI cached from it in ~/.aws/cli/cache. A plain `aws sso logout`
+//    would end every SSO sign-in on the laptop, the engineer's own included,
+//    so it runs with a temporary user folder that holds only this client's
+//    token: AWS ends that one session and nothing else is touched.
+//  - AWS keys pasted for the client (STS): its credentials file. AWS cannot
+//    end them early; they stop working when they expire.
+//  - Azure: `az account clear` in the client's own az folder.
+//  - Google Cloud: `gcloud auth revoke --all` in its own gcloud folder.
+//  - Oracle Cloud: the session tokens and keys in its own oci folder. OCI
+//    has no command that ends a session early (`oci session terminate` only
+//    deletes files, and also looks in ~/.oci, so it is not used).
+// The engineer's own ~/.aws config, ~/.azure and ~/.config/gcloud are never
+// read or changed. Each step also deletes its files itself, so a sign-in is
+// gone from the laptop even when the cloud's tool is missing or offline.
+// ---------------------------------------------------------------------------
+
+const sha1Hex = (s) => crypto.createHash("sha1").update(String(s), "utf8").digest("hex");
+const isFile = (f) => { try { return fs.statSync(f).isFile(); } catch { return false; } };
+const isDir = (f) => { try { return fs.statSync(f).isDirectory(); } catch { return false; } };
+
+// The AWS CLI's cache files for a client's SSO session (botocore names them
+// by SHA-1: the token by the sso-session name, role credentials by the
+// account, role and session name).
+function awsSsoCacheFiles(userHome, client) {
+  const session = ssoSessionName(client);
+  return {
+    token: path.join(userHome, ".aws", "sso", "cache", sha1Hex(session) + ".json"),
+    roles: ssoAccounts(client).map((a) => path.join(userHome, ".aws", "cli", "cache",
+      sha1Hex(JSON.stringify({ accountId: String(a.id), roleName: String(a.role), sessionName: session })) + ".json")),
+  };
+}
+
+// Deletes files and folders, collecting what could not be deleted.
+function removeAll(paths, problems) {
+  for (const p of paths) {
+    try { fs.rmSync(p, { recursive: true, force: true }); } catch (e) { problems.push(`could not delete ${p}: ${e.message}`); }
+  }
+}
+
+async function logoutAwsSso(deps, client, userHome, problems) {
+  const files = awsSsoCacheFiles(userHome, client);
+  const found = [files.token, ...files.roles].filter(isFile);
+  const item = { what: `AWS SSO (${client.auth.sso.start_url})` };
+  if (!found.length) return { ...item, state: "none" };
+  let ended = "";
+  if (isFile(files.token)) {
+    const base = path.join(deps.home, "state", client.client, "aws");
+    let tmpHome = "";
+    try {
+      fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+      tmpHome = fs.mkdtempSync(path.join(base, "signout-"));
+      const put = (src, sub) => {
+        const dir = path.join(tmpHome, ".aws", ...sub);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        fs.copyFileSync(src, path.join(dir, path.basename(src)));
+      };
+      put(files.token, ["sso", "cache"]);
+      for (const f of files.roles) if (isFile(f)) put(f, ["cli", "cache"]);
+      // The AWS CLI finds its caches through the user folder: HOME, or
+      // USERPROFILE on Windows.
+      const env = { ...awsEnv(writeAwsConfig(deps.home, client), ssoAccounts(client)[0]), HOME: tmpHome, USERPROFILE: tmpHome };
+      const out = await deps.runner.run(env, "aws", ["sso", "logout"]);
+      ended = out.code === 0 ? "" : firstLine(out.stderr) || `aws sso logout exited with code ${out.code}`;
+    } catch (e) {
+      ended = /aws not found/.test(e.message) ? "AWS CLI not found" : e.message;
+    } finally {
+      if (tmpHome) removeAll([tmpHome], problems);
+    }
+  } else {
+    ended = "no SSO token was left, only cached role credentials";
+  }
+  removeAll(found, problems);
+  return ended
+    ? { ...item, state: "removed", note: `removed from this laptop, but AWS was not told to end it (${ended}). It ends by itself at the session length ${client.client} set.` }
+    : { ...item, state: "signed-out", note: "signed out; AWS ended the session." };
+}
+
+function logoutAwsKeys(deps, client, problems) {
+  const accounts = client.accounts.filter((a) => signinOf(client, a) === AUTH_STS);
+  const file = awsPaths(deps.home, client).credentials;
+  let text = "";
+  try { text = fs.readFileSync(file, "utf8"); } catch { /* none pasted */ }
+  const pasted = [...text.matchAll(/^\s*\[([^\]]+)\]\s*$/gm)].map((m) => m[1].trim());
+  if (!accounts.length && !pasted.length) return null;
+  const item = { what: "AWS keys pasted" + (accounts.length ? ` for ${accounts.map((a) => a.name).join(", ")}` : "") };
+  if (!isFile(file)) return { ...item, state: "none" };
+  removeAll([file], problems);
+  return { ...item, state: "removed", note: `removed from this laptop${pasted.length ? ` (${pasted.join(", ")})` : ""}. AWS can't end pasted keys early; they stop working when they expire.` };
+}
+
+// Signs out of az or gcloud in the client's own folder, then deletes the
+// files that hold the sign-in.
+async function logoutCloudTool(deps, client, cloud, problems) {
+  const accounts = client.accounts.filter((a) => cloudOf(a) === cloud);
+  if (!accounts.length) return null;
+  const dir = path.join(deps.home, "state", client.client, cloud === "azure" ? "azure" : "gcloud");
+  const item = { what: CLOUD_NAME[cloud] };
+  const files = cloud === "azure"
+    ? ["msal_token_cache.json", "msal_token_cache.bin", "msal_http_cache.bin", "service_principal_entries.json", "service_principal_entries.bin", "accessTokens.json"]
+    : ["credentials.db", "access_tokens.db", "legacy_credentials", "application_default_credentials.json"];
+  let signedIn = files.some((f) => fs.existsSync(path.join(dir, f)));
+  if (cloud === "azure" && !signedIn) {
+    // With the Windows sign-in broker az keeps no token file, only the account.
+    try {
+      const p = JSON.parse(fs.readFileSync(path.join(dir, "azureProfile.json"), "utf8").replace(/^﻿/, ""));
+      signedIn = Array.isArray(p.subscriptions) && p.subscriptions.length > 0;
+    } catch { /* no profile */ }
+  }
+  if (!signedIn) return { ...item, state: "none" };
+  const [tool, args] = cloud === "azure" ? ["az", ["account", "clear"]] : ["gcloud", ["auth", "revoke", "--all", "--quiet"]];
+  let failed = "";
+  try {
+    const out = await deps.runner.run(cloudEnv(deps, client, accounts[0]), tool, args);
+    if (out.code !== 0) failed = firstLine(out.stderr) || `${tool} exited with code ${out.code}`;
+  } catch (e) {
+    failed = e.message === `${tool} not found` ? `${CLI_NAME[cloud]} not found` : e.message;
+  }
+  // azureProfile.json only lists the signed-in account and its subscriptions.
+  removeAll([...files, ...(cloud === "azure" ? ["azureProfile.json"] : [])].map((f) => path.join(dir, f)), problems);
+  if (!failed) return { ...item, state: "signed-out", note: cloud === "azure" ? "signed out." : "signed out; Google revoked the sign-in." };
+  return { ...item, state: "removed", note: `removed the saved sign-in from this laptop, but ${tool} could not sign out (${failed}).` +
+    (cloud === "azure" && IS_WINDOWS ? " If Windows still lists the account under Settings, Accounts, Email & accounts, remove it there." : "") };
+}
+
+function logoutOci(deps, client, problems) {
+  const accounts = client.accounts.filter((a) => cloudOf(a) === "oci");
+  if (!accounts.length) return null;
+  const dir = path.join(deps.home, "state", client.client, "oci");
+  const item = { what: CLOUD_NAME.oci };
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n !== "oci_cli_rc"); } catch { /* never signed in */ }
+  if (!names.length) return { ...item, state: "none" };
+  removeAll(names.map((n) => path.join(dir, n)), problems);
+  return { ...item, state: "removed", note: "removed the session token and its key from this laptop. OCI has no way to end a session early; without them it can't be used or refreshed." };
+}
+
+// Signs out of one client. Returns { ended, left, items, problems }.
+async function logout(deps, client, { via = "cli" } = {}) {
+  const problems = [];
+  const kill = deps.killTree || killTree;
+  let ended = 0;
+  let left = 0;
+  for (const s of listSessions(deps.home).filter((x) => x.client === client.client)) {
+    if (!s.endable) { left++; continue; }
+    try { endSession(deps.home, s.id, kill); ended++; } catch { left++; }
+  }
+  const userHome = deps.userHome || os.homedir();
+  const items = [];
+  if (ssoAccounts(client).length) items.push(await logoutAwsSso(deps, client, userHome, problems));
+  items.push(logoutAwsKeys(deps, client, problems));
+  items.push(await logoutCloudTool(deps, client, "azure", problems));
+  items.push(await logoutCloudTool(deps, client, "gcp", problems));
+  items.push(logoutOci(deps, client, problems));
+  const done = items.filter(Boolean);
+  try {
+    auditLog(deps.home, { client: client.client, action: "logout", signed_out: done.filter((i) => i.state !== "none").map((i) => i.what), sessions_ended: ended || undefined, via });
+  } catch (e) { problems.push(`could not write the audit log: ${e.message}`); }
+  return { ended, left, items: done, problems };
+}
+
+function logoutLines(r, client) {
+  const lines = [];
+  if (r.ended || r.left) {
+    lines.push(`Ended ${plural(r.ended, "open session")}.` + (r.left ? ` ${plural(r.left, "session")} run on the other side (Windows or WSL); close ${r.left === 1 ? "its window" : "their windows"} there.` : ""));
+  }
+  for (const i of r.items) lines.push(`${i.what}: ${i.state === "none" ? "not signed in." : i.note}`);
+  if (!r.items.length) lines.push(`${client.client} has no accounts to sign out of.`);
+  for (const p of r.problems) lines.push(`Problem: ${p}`);
+  return lines;
+}
+
+// One line for the UI's message.
+function logoutSummary(r, client) {
+  const out = r.items.filter((i) => i.state !== "none");
+  let msg = out.length ? `Signed out of ${client.client}: ${out.map((i) => i.what.replace(/ \(.*\)$/, "")).join(", ")}.` : `${client.client} had no sign-ins on this laptop.`;
+  if (r.ended) msg += ` Ended ${plural(r.ended, "open session")}.`;
+  if (r.left) msg += ` ${plural(r.left, "session")} run on the other side (Windows or WSL); close ${r.left === 1 ? "its window" : "their windows"} there.`;
+  const notes = out.filter((i) => i.state === "removed" && /not told|could not/.test(i.note));
+  for (const i of notes) msg += ` ${i.what.replace(/ \(.*\)$/, "")}: ${i.note}`;
+  if (r.problems.length) msg += ` Problem: ${r.problems.join("; ")}`;
+  return msg;
+}
+
 async function sshCloud(deps, io, opts, client, account, res) {
   const reason = await confirmAndAudit(deps, io, opts, client, account, res, "ssh");
   if (reason === null) return 1;
@@ -4158,6 +4348,17 @@ function createUIHandler(opts) {
             const s = endSession(opts.home, body.id, (opts.deps && opts.deps.killTree) || killTree);
             return json(res, 200, { ok: true, message: `Ended ${s.kind.toLowerCase()} to ${s.resource}.` });
           } catch (e) { return json(res, 400, { error: e.message }); }
+        }
+        case "POST /api/logout": {
+          let body;
+          try { body = await readJSON(req); } catch (e) { return json(res, 400, { error: e.message }); }
+          if (!isObj(body) || typeof body.client !== "string") return json(res, 400, { error: "client is required" });
+          let client;
+          try { client = loadClientDir(clientsDir).find((c) => c.client === body.client); } catch (e) { return json(res, 400, { error: e.message }); }
+          if (!client) return json(res, 404, { error: `no client named "${body.client}"` });
+          const r = await logout({ ...opts.deps, home: opts.home, killTree: (opts.deps && opts.deps.killTree) || killTree }, client, { via: "ui" });
+          return json(res, 200, { ok: !r.problems.length, message: logoutSummary(r, client), lines: logoutLines(r, client), ended: r.ended, left: r.left,
+            signedOut: r.items.filter((i) => i.state !== "none").map((i) => i.what) });
         }
         case "POST /api/quit": {
           let body;
@@ -6180,6 +6381,29 @@ function uiBrowserApp() {
     modal({ title: "Sign in to " + c.client, text: "This client needs " + targets.length + " separate sign-ins. Pick one.", body: box, noOk: true });
   }
 
+  // Sign out of a client: ends its open sessions, then signs out of each of
+  // its clouds. Only the client's own sign-ins, kept in Wayfinder's folder.
+  function clientSignOut(c) {
+    if (state.demo) return toast("Sample: in real use this ends " + c.client + "'s open sessions and signs out of each of its clouds.");
+    const open = currentSessions().filter((s) => s.client === c.client).length;
+    const clouds = [...new Set(c.accounts.map((a) => cloudOf(a) === "aws" ? (signinOf(c, a) === "sts" ? "pasted AWS keys" : "AWS SSO") : CLOUD_LABEL[cloudOf(a)]))];
+    modal({
+      title: "Sign out of " + c.client + "?",
+      text: (open ? "This ends " + plural(open, "open session") + " for " + c.client + ", then signs out of " : "This signs out of ") +
+        (clouds.join(", ") || "its clouds") + " for " + c.client + " on this laptop. Your own AWS, Azure and Google sign-ins outside Wayfinder are not touched.",
+      okLabel: "Sign out",
+      onOk: async () => {
+        const out = await api("/api/logout", { method: "POST", body: { client: c.client } });
+        toast(out.message, !out.ok);
+        const names = c.accounts.map((a) => a.name);
+        forgetSignIn(names);
+        if (names.includes(state.account)) refreshSignIn();
+        refreshSessions();
+        checkAccounts(names, true);
+      },
+    });
+  }
+
   function openClient(name) {
     state.detail = name;
     pickClient(name);
@@ -6220,6 +6444,7 @@ function uiBrowserApp() {
         statusChip(names),
         el("div", { class: "actions" },
           el("button", { class: "btn primary", title: signInTargets(c).map((t) => t.label + " (" + t.sub + ")").join("\n"), onclick: () => clientSignIn(c) }, "Sign in"),
+          el("button", { class: "btn", title: "End " + c.client + "'s open sessions and sign out of its clouds on this laptop", onclick: () => clientSignOut(c) }, "Sign out"),
           el("button", { class: "btn", onclick: () => openClient(c.client) }, "Details"),
           el("button", { class: "btn", onclick: () => editClient(c.client) }, "Edit"),
           el("button", { class: "btn danger", onclick: () => deleteClient(c.client) }, "Delete"))));
@@ -6243,6 +6468,7 @@ function uiBrowserApp() {
         statusChip(names),
         el("span", { class: "spacer" }),
         el("button", { class: "btn primary", onclick: () => clientSignIn(c) }, "Sign in"),
+        el("button", { class: "btn", title: "End " + c.client + "'s open sessions and sign out of its clouds on this laptop", onclick: () => clientSignOut(c) }, "Sign out"),
         el("button", { class: "btn", onclick: () => editClient(c.client) }, "Edit client"),
         el("button", { class: "btn danger", onclick: () => deleteClient(c.client) }, "Delete")),
       el("div", { class: "tiles" },
@@ -7715,7 +7941,8 @@ function uiBrowserApp() {
           el("button", { class: "client-link", onclick: () => openClient(c.client) }, c.client),
           el("div", { class: "meta" }, signInTargets(c).map((t) => t.label + (t.label === "AWS SSO" ? "" : " (" + t.sub + ")")).join(" · ") || "No accounts")),
         el("div", { class: "actions" }, statusChip(c.accounts.map((a) => a.name)),
-          el("button", { class: "btn", onclick: () => clientSignIn(c) }, "Sign in"))));
+          el("button", { class: "btn", onclick: () => clientSignIn(c) }, "Sign in"),
+          el("button", { class: "btn", title: "End " + c.client + "'s open sessions and sign out of its clouds on this laptop", onclick: () => clientSignOut(c) }, "Sign out"))));
     }
     cols.append(el("div", null, el("h3", null, "Sign-in by client"), signin));
     groups.append(cols);
@@ -7726,7 +7953,7 @@ function uiBrowserApp() {
     for (const a of activity.slice(0, 10)) {
       act.append(el("div", { class: "client-card" },
         el("div", null,
-          el("div", { class: "name" }, a.action + " · " + (a.resource ? a.resource + " in " : "") + a.account),
+          el("div", { class: "name" }, a.action + " · " + (a.resource ? a.resource + " in " : "") + (a.account || a.client || "")),
           el("div", { class: "meta" }, (a.user || "") + " · " + minutesAgo(startedAt(a.time)) + " ago" + (a.reason ? " · " + a.reason : ""))),
         el("span")));
     }
@@ -8012,6 +8239,8 @@ Usage:
 Commands:
   login <account>                  Sign in: AWS SSO or temporary keys (STS), Microsoft Entra ID (az), Google account (gcloud)
   login <client>                   Sign in to the client's one org SSO and each of its Entra tenants; covers every account that uses them
+  logout <client>                  Sign out of a client: ends its open sessions, then signs out of its AWS SSO,
+                                   Azure and Google sign-ins and deletes its pasted AWS keys and Oracle Cloud session
   ssh <account> <resource>         Shell on a VM: EC2 through SSM, Azure through Bastion, GCP through IAP
                                    (Windows VMs: Remote Desktop)
   db <account> <resource>          Reach a database (tunnel if needed) and copy its password or token
@@ -8106,7 +8335,8 @@ async function main(argv, io) {
   if (!cmd) { io.err(USAGE); return 2; }
   const home = () => resolveHome(io, homeFlag);
   const deps = () => ({ home: home(), runner: io.runner, net: io.net, getenv: io.getenv,
-    launchTerminal: io.launchTerminal, copyToClipboard: io.copyToClipboard, waitForPort: io.waitForPort });
+    launchTerminal: io.launchTerminal, copyToClipboard: io.copyToClipboard, waitForPort: io.waitForPort,
+    userHome: io.homedir ? io.homedir() : os.homedir(), killTree: io.killTree });
 
   switch (cmd) {
     case "version": {
@@ -8405,6 +8635,28 @@ async function main(argv, io) {
         }
         io.out(lines.join("\n") + "\n");
       }
+      return 0;
+    }
+
+    case "logout": {
+      const bad = args.find((a) => a.startsWith("-"));
+      const pos = args.filter((a) => !a.startsWith("-"));
+      if (bad) { io.err(`unknown option ${bad}\n`); return 2; }
+      if (pos.length !== 1) { io.err("usage: node wayfinder.cjs logout <client>\n"); return 2; }
+      const clients = loadClientsOrSay(io, home());
+      if (!clients) return 1;
+      let client = clients.find((c) => c.client === pos[0]);
+      if (!client) {
+        const hit = clients.find((c) => c.accounts.some((a) => a.name === pos[0]));
+        if (!hit) { io.err(`no client or account named "${pos[0]}" in your client files\n`); return 1; }
+        client = hit;
+        io.out(`${pos[0]} is an account of ${client.client}. Sign out covers the whole client, so this signs out of all of its accounts.\n`);
+      }
+      io.out(`Signing out of ${client.client}...\n`);
+      const r = await logout(deps(), client, { via: "cli" });
+      for (const line of logoutLines(r, client)) io.out(line + "\n");
+      if (r.problems.length) return 1;
+      io.out(`Done. Sign in again with: node wayfinder.cjs login ${client.client}\n`);
       return 0;
     }
 

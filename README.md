@@ -184,6 +184,7 @@ Wayfinder works out the right account, role and path, then checks each step.
 | Add and remove on each resource page | **Add or remove servers / databases / Kubernetes clusters** on the Servers, Databases and Kubernetes pages opens the resource editor for one client, limited to that page's types (Kubernetes adds only EKS, AKS and GKE clusters); **Discover** there finds only that type. Settings > Resources still edits every type | 0.38 |
 | Groups list | Settings > **Groups** keeps the group names; the resource editor picks a resource's Group from a drop-down of them (0.35: no New group option in the editor) | 0.34 |
 | Doctor on start | The UI runs doctor for every resource in the background when it starts; status on every list and on Settings > Resources with Problems only, Diagnose, Re-run doctor | 0.25 |
+| Sign out | **Sign out** next to every client (Clients, the client's page, Overview) or `logout <client>`: ends the client's open sessions, then signs out of its AWS SSO, Azure and Google sign-ins and deletes its pasted AWS keys and Oracle Cloud session, leaving your own sign-ins alone | 0.46 |
 
 Windows is the main target today; macOS and Linux work for the CLI and UI
 and will get more polish later.
@@ -499,6 +500,7 @@ node wayfinder.cjs ui --no-browser     # print the link only (--no-open works to
 node wayfinder.cjs ui --new-session    # sign out every open tab
 node wayfinder.cjs stop                # stop the UI (same as Quit in the UI)
 node wayfinder.cjs stop --sessions     # also end every open shell, tunnel and kubectl session
+node wayfinder.cjs logout acme         # sign out of one client (same as Sign out in the UI)
 ```
 
 **Background mode.** `ui --background` starts the UI as its own process,
@@ -512,6 +514,35 @@ one is an older version, which it replaces).
 shows a page saying it has stopped. Shells, tunnels and Remote Desktop
 windows are their own processes and keep running, unless you tick **Also end
 the open sessions** in the Quit dialog (or use `stop --sessions`).
+
+### Sign out
+
+A client's sign-in stays on the laptop until it runs out by itself (AWS SSO
+after the session length the client set, Oracle Cloud after Wayfinder's
+12-hour limit, Azure and Google not until someone signs out). On a shared or
+client laptop, sign out when you're done: **Sign out** next to the client
+(on Clients, on the client's page and under Sign-in by client on Overview),
+or:
+
+```powershell
+node wayfinder.cjs logout acme         # a client's name, or any of its account names
+```
+
+It works per client, because a client's accounts share their sign-ins. It
+first ends that client's open shells, tunnels and kubectl sessions, then:
+
+| Sign-in | What sign out does |
+|---|---|
+| AWS SSO | Asks AWS to end the client's SSO session (`aws sso logout`), then deletes the client's SSO token and the role credentials the AWS CLI cached from it. The AWS CLI keeps both in `~/.aws/sso/cache` and `~/.aws/cli/cache`; Wayfinder deletes only the files of the client's own SSO session (`wayfinder-<client>`), and runs `aws sso logout` with a temporary folder that holds only that token, because on its own it would end every SSO sign-in on the laptop, yours included |
+| Pasted AWS keys (STS) | Deletes the client's credentials file. AWS can't end these keys early; they stop working when they expire |
+| Azure | `az account clear` in the client's own az folder, then deletes the token files left there |
+| Google Cloud | `gcloud auth revoke --all` in the client's own gcloud folder (Google revokes the sign-in), then deletes the credential files left there |
+| Oracle Cloud | Deletes the session token and its key from the client's own oci folder. OCI has no command that ends a session early |
+
+If a cloud's tool is missing or can't reach the cloud, the sign-in is still
+deleted from the laptop and sign out says what it couldn't do. Your own
+`~/.aws` settings and SSO sign-ins, `~/.azure` and `~/.config/gcloud` are
+not changed. Each sign out is written to `audit.log`.
 
 ### Updating
 
@@ -542,9 +573,9 @@ it, set `VERSION` in `wayfinder.cjs`, then:
 ```sh
 git config gpg.format ssh
 git config user.signingkey /path/to/your/id_ed25519   # the private key file
-git tag -s v0.45.0 -m "Wayfinder 0.45.0"
-git -c gpg.ssh.allowedSignersFile=release-signers tag -v v0.45.0   # optional check
-git push origin main v0.45.0
+git tag -s v0.46.0 -m "Wayfinder 0.46.0"
+git -c gpg.ssh.allowedSignersFile=release-signers tag -v v0.46.0   # optional check
+git push origin main v0.46.0
 ```
 
 A laptop learns a new key only through a release it already trusts, or a

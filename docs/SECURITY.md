@@ -26,7 +26,11 @@ No inbound ports, public IPs, SSH keys or VPNs are needed on your side.
   installed with `git clone`, the Git repository it was cloned from (see
   Updates below). No telemetry and no third-party services.
 - Change the engineer's own cloud settings (`~/.aws`, `~/.azure`,
-  `~/.config/gcloud`, `~/.kube/config`).
+  `~/.config/gcloud`, `~/.kube/config`). The one exception is the AWS
+  CLI's caches: `aws sso login` keeps each client's SSO token in
+  `~/.aws/sso/cache` (under the client's own SSO session name), and sign out
+  deletes that client's token and the role credentials cached from it there,
+  and nothing else.
 
 **What it stores** (in `.wayfinder` in the engineer's user folder. On macOS
 and Linux its files are created readable only by the engineer. Windows has
@@ -38,7 +42,8 @@ sits in, which by default only the engineer and administrators can read):
   removed before any command runs.
 - A kubeconfig per cluster that fetches short-lived tokens when used.
 - `audit.log`: one line per connection (time, user, account, resource,
-  action, reason).
+  action, reason) and per sign out (time, user, client, what was signed
+  out).
 
 **Controls**
 - Accounts marked `prod` need a reason or ticket for every connection, and
@@ -48,6 +53,16 @@ sits in, which by default only the engineer and administrators can read):
   sent with the SSM session (`start-session --reason`), so CloudTrail
   records it. Your cloud's own logs (CloudTrail, Azure Activity Log and
   Bastion logs, Cloud Audit Logs) record every session.
+- Sign out per client (**Sign out** in the UI, or `logout <client>`) ends
+  the client's open sessions, then ends its sign-ins: AWS SSO through `aws
+  sso logout` scoped to that client's session alone, `az account clear` and
+  `gcloud auth revoke --all` in the client's own folders, and deletes its
+  pasted AWS keys and Oracle Cloud session token and key. Pasted AWS keys
+  and Oracle Cloud sessions can't be ended early at the cloud; once deleted
+  they can't be used from the laptop. Without sign out, a sign-in lasts until
+  it expires: AWS SSO for the session length the client set, Oracle Cloud up
+  to 12 hours, Azure and Google until someone signs out. Each sign out is
+  recorded in the audit log.
 - Client files are checked before use: values with line breaks or other
   control characters are refused, so a profile can't add settings to the
   AWS configuration Wayfinder writes.
