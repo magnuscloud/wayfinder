@@ -1,3 +1,8 @@
 # Keep wayfinder.cjs byte-for-byte identical on every OS, so a cloned copy
 # has the same SHA-256 as the release file.
 wayfinder.cjs -text
+# Examples and docs keep LF on every OS, so tests that edit them behave the same.
+*.yaml text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+release-signers text eol=lf

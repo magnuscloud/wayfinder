@@ -162,8 +162,10 @@ and gives a fix for anything that fails.
 - **Update**: **Quit** Wayfinder, replace `wayfinder.cjs` with the new
   release and check its hash, then start it again. Your client profiles and
   favorites are kept. The UI's **Update** button works only for a copy
-  installed with `git clone`; for a copy from the release zip it says so and
-  changes nothing.
+  installed with `git clone`, and installs only releases signed with a key
+  in `release-signers`; for a copy from the release zip it says so and
+  changes nothing. To turn it off on a laptop: `node wayfinder.cjs settings
+  updates off`, or set `WAYFINDER_UPDATES=off`.
 - **Remove**: delete `wayfinder.cjs` and the `.wayfinder` folder in your
   user folder (client profiles, per-client sign-in folders, kubeconfigs,
   audit log). Wayfinder changes nothing else on the laptop.

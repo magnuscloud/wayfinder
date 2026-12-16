@@ -515,18 +515,46 @@ the open sessions** in the Quit dialog (or use `stop --sessions`).
 
 ### Updating
 
-**Update**, next to Quit, gets the latest version from the `main` branch.
-Wayfinder checks main a few seconds after it starts and every 6 hours
-(`git fetch`, which changes none of your files), and the button turns green
-with the number of new commits when there are some. Pressing it checks
-again and lists the new commits; **Update now** runs a fast-forward only
-`git merge` of main, checks that the new version starts, and restarts
-Wayfinder with it (in the background). Open tabs reload by themselves, and
-open terminal windows and tunnels keep running. If the new version doesn't
-start, Wayfinder goes back to the version you had.
+**Update**, next to Quit, installs the newest **signed release**: a tag
+`vX.Y.Z` on the `main` branch, signed with an SSH ed25519 key listed in
+[`release-signers`](release-signers). Commits on main that no signed release
+covers are never installed. Wayfinder checks a few seconds after it starts
+and every 6 hours (`git fetch` of main and the release tags, which changes
+none of your files), and the button turns green when a new release is out.
+Pressing it checks again and lists the new commits; **Update now** checks
+the tag's signature against the keys in your installed copy's
+`release-signers` (so a change pushed to GitHub can't add its own key),
+runs a fast-forward only `git merge` to the release, checks that the new
+version starts, and restarts Wayfinder with it (in the background). Open
+tabs reload by themselves, and open terminal windows and tunnels keep
+running. If the new version doesn't start, Wayfinder goes back to the
+version you had.
+
+**Turning Update off** (for example on a client's laptops, where someone
+else installs new versions): `node wayfinder.cjs settings updates off`, or
+set the environment variable `WAYFINDER_UPDATES=off`, which the settings
+can't override. Wayfinder then makes no update checks at all.
+
+**Publishing a signed release** (maintainers): add the public half of an
+ed25519 SSH key to `release-signers` as `name ssh-ed25519 AAAA...` and push
+it, set `VERSION` in `wayfinder.cjs`, then:
+
+```sh
+git config gpg.format ssh
+git config user.signingkey /path/to/your/id_ed25519   # the private key file
+git tag -s v0.45.0 -m "Wayfinder 0.45.0"
+git -c gpg.ssh.allowedSignersFile=release-signers tag -v v0.45.0   # optional check
+git push origin main v0.45.0
+```
+
+A laptop learns a new key only through a release it already trusts, or a
+first `git pull --ff-only` by hand.
 
 Update never overwrites anything. It leaves the copy alone, and says why,
 when:
+
+- the newest release isn't signed by a key in `release-signers`, or the
+  copy has no key there yet;
 
 - the copy is on a branch other than `main`;
 - you changed files Wayfinder tracks (commit them, or `git stash`);
@@ -650,6 +678,7 @@ UI under **Settings**, **Terminal**, or from the CLI:
 | `terminal` | The window the UI's Connect and Sign in buttons open | `auto` (Windows Terminal if installed, else default console window), `windows-terminal`, `console` | `auto` (Terminal), `iterm` | `auto` (Windows Terminal when in WSL), `windows-terminal` (WSL only), `gnome-terminal`, `konsole`, `xterm` |
 | `shell` | The shell `kube` opens with `KUBECONFIG` set | `auto` (PowerShell 7, else Windows PowerShell), `pwsh`, `powershell`, `cmd`, `git-bash`, `wsl` | `auto` (your login shell), `zsh`, `bash` | `auto`, `bash`, `zsh` |
 | `wsl_distro` | Windows only: the WSL distribution the `wsl` shell opens | empty = your default distribution, or a name from `wsl -l` | | |
+| `updates` | Whether the UI checks for and offers signed releases (`WAYFINDER_UPDATES=off` also turns it off) | `on`, `off` | `on`, `off` | `on`, `off` |
 
 ```powershell
 node wayfinder.cjs settings                         # show the choices; (not found) marks missing programs
@@ -657,6 +686,7 @@ node wayfinder.cjs settings terminal windows-terminal
 node wayfinder.cjs settings shell git-bash
 node wayfinder.cjs settings shell wsl
 node wayfinder.cjs settings wsl-distro Ubuntu-22.04   # or: default
+node wayfinder.cjs settings updates off               # no update checks on this laptop
 node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
 ```
 

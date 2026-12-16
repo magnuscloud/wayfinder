@@ -1,0 +1,17 @@
+# Keys whose signed release tags Wayfinder's Update button installs.
+#
+# One line per key, in git's allowed signers format:
+#   name ssh-ed25519 AAAA...
+# Only ed25519 SSH keys are read. Update checks a new release against the
+# keys in this file as it is in the copy already installed, so a key added
+# here reaches a laptop only with a release that laptop already trusts (or a
+# first `git pull --ff-only` by hand).
+#
+# To publish a signed release (vX.Y.Z must match VERSION in wayfinder.cjs),
+# with git config gpg.format ssh and user.signingkey set to the private key
+# whose public half is listed here:
+#   git tag -s vX.Y.Z -m "Wayfinder X.Y.Z"
+#   git push origin main vX.Y.Z
+# See "Updating" in README.md.
+#
+# No key is listed yet, so Update installs nothing until one is added.

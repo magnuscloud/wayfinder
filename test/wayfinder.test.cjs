@@ -1444,8 +1444,8 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
   const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true });
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true, updates: "on" });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true, updates: "on" });
   assert.equal(w.saveSettings(home, { kube_prompt: "full" }).kube_prompt, "full");
   assert.throws(() => w.saveSettings(home, { kube_prompt: "fancy" }), /kube_prompt must be one of: short, full, off/);
   w.saveSettings(home, { kube_prompt: "short" });
@@ -2037,7 +2037,8 @@ test("doctor azure bastion-forward: checks the jump VM instead of a direct route
 test("login <client>: one az login per Entra tenant", async () => {
   const home = multiHome();
   const f = path.join(home, "clients", "globex.yaml");
-  fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace("accounts:\n", "accounts:\n  - name: globex-azure-dev\n    cloud: azure\n    subscription: \"11111111-2222-3333-4444-555555555555\"\n    tenant: globex.onmicrosoft.com\n    env: dev\n"));
+  // Line endings as git checked them out (CRLF on Windows) made plain.
+  fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n").replace("accounts:\n", "accounts:\n  - name: globex-azure-dev\n    cloud: azure\n    subscription: \"11111111-2222-3333-4444-555555555555\"\n    tenant: globex.onmicrosoft.com\n    env: dev\n"));
   const runner = cloudRunner();
   const { code } = await cli(["login", "globex"], home, { runner });
   assert.equal(code, 0);
@@ -2107,7 +2108,8 @@ test("kube aks bastion-forward: a tunnel that does not open shows what az said",
 function ociHome() {
   const home = multiHome();
   const f = path.join(home, "clients", "globex.yaml");
-  fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace("accounts:\n", "accounts:\n  - name: globex-oci-prod\n    cloud: oci\n    tenancy: globexcorp\n    region: us-ashburn-1\n    env: prod\n" +
+  // Line endings as git checked them out (CRLF on Windows) made plain.
+  fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace(/\r\n/g, "\n").replace("accounts:\n", "accounts:\n  - name: globex-oci-prod\n    cloud: oci\n    tenancy: globexcorp\n    region: us-ashburn-1\n    env: prod\n" +
     "  - name: globex-oci-dev\n    cloud: oci\n    tenancy: globexcorp\n    region: uk-london-1\n    compartment: ocid1.compartment.oc1..aaaaaaaabbbbbbbb\n    env: dev\n"));
   return home;
 }
@@ -2709,6 +2711,81 @@ function gitRunner(responses, { missing = false } = {}) {
     },
   };
 }
+// An ed25519 SSH key, and SSH signatures in the format `git tag -s` writes
+// with gpg.format=ssh (ssh-keygen -Y sign -n git).
+function sshKeyPair() {
+  const crypto = require("node:crypto");
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const raw = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
+  const put = (b) => { const l = Buffer.alloc(4); l.writeUInt32BE(Buffer.from(b).length); return Buffer.concat([l, Buffer.from(b)]); };
+  const blob = Buffer.concat([put("ssh-ed25519"), put(raw)]);
+  const line = `releases@example.com ssh-ed25519 ${blob.toString("base64")} comment`;
+  const sign = (payload, ns = "git") => {
+    const h = crypto.createHash("sha512").update(payload).digest();
+    const sig = crypto.sign(null, Buffer.concat([Buffer.from("SSHSIG"), put(ns), put(""), put("sha512"), put(h)]), privateKey);
+    const v = Buffer.alloc(4); v.writeUInt32BE(1);
+    const out = Buffer.concat([Buffer.from("SSHSIG"), v, put(blob), put(ns), put(""), put("sha512"), put(Buffer.concat([put("ssh-ed25519"), put(sig)]))]);
+    return "-----BEGIN SSH SIGNATURE-----\n" + out.toString("base64").match(/.{1,70}/g).join("\n") + "\n-----END SSH SIGNATURE-----\n";
+  };
+  return { line, sign };
+}
+const tagText = (commit, name, signer) => {
+  const payload = `object ${commit}\ntype commit\ntag ${name}\ntagger Rel <rel@example.com> 1765000000 +0000\n\n${name}\n`;
+  return signer ? payload + signer.sign(payload) : payload;
+};
+
+test("release signatures: only keys in release-signers, only for git, only untouched", () => {
+  const k = sshKeyPair();
+  const other = sshKeyPair();
+  const keys = w.parseSigners(`# Wayfinder release keys\n${k.line}\n`);
+  assert.equal(keys.length, 1);
+  assert.equal(w.parseSigners(`a namespaces="file" ${k.line.split(" ").slice(1).join(" ")}\n`).length, 0);
+  assert.equal(w.parseSigners(`a namespaces="file,git" ${k.line.split(" ").slice(1).join(" ")}\n`).length, 1);
+  assert.equal(w.parseSigners("a ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ\n").length, 0);
+  const text = tagText("a".repeat(40), "v1.2.3", k);
+  const t = w.splitSignedTag(text);
+  assert.equal(t.name, "v1.2.3");
+  assert.equal(w.verifySshSignature(Buffer.from(t.payload), t.signature, keys).ok, true);
+  assert.match(w.verifySshSignature(Buffer.from(t.payload.replace("v1.2.3\n", "v1.2.4\n")), t.signature, keys).error, /does not match/);
+  const o = w.splitSignedTag(tagText("a".repeat(40), "v1.2.3", other));
+  assert.match(w.verifySshSignature(Buffer.from(o.payload), o.signature, keys).error, /isn't in release-signers/);
+  const f = w.splitSignedTag(tagText("a".repeat(40), "v1.2.3", { sign: (p) => k.sign(p, "file") }));
+  assert.match(w.verifySshSignature(Buffer.from(f.payload), f.signature, keys).error, /not made for git/);
+  assert.match(w.verifySshSignature(Buffer.from("x"), "", keys).error, /no SSH signature/);
+  assert.match(w.verifySshSignature(Buffer.from("x"), "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----", keys).error, /format/);
+});
+
+test("update can be turned off in settings or with WAYFINDER_UPDATES", async () => {
+  assert.equal(w.updatesOff({ updates: "on" }, () => undefined), false);
+  assert.equal(w.updatesOff({ updates: "off" }, () => undefined), true);
+  assert.equal(w.updatesOff({ updates: "on" }, (k) => (k === "WAYFINDER_UPDATES" ? "off" : undefined)), true);
+  assert.equal(w.updatesOff({}, (k) => (k === "WAYFINDER_UPDATES" ? "0" : undefined)), true);
+  const runner = gitRunner([]);
+  const u = w.makeUpdater({ runner, version: "1.0.0", off: () => true });
+  const s = await u.check();
+  assert.equal(s.kind, "off");
+  assert.equal((await u.apply()).ok, false);
+  // No git at all, so nothing goes over the network.
+  assert.equal(runner.calls.length, 0);
+  const home = cliHome();
+  let r = await cli(["settings", "updates", "off"], home);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(w.loadSettings(home).updates, "off");
+  assert.equal((await cli(["settings", "updates", "maybe"], home)).code, 2);
+  r = await cli(["settings"], home);
+  assert.match(r.out, /^updates: off/m);
+});
+
+// A copy on main, with a release-signers file next to its wayfinder.cjs.
+function signedCopy(signer) {
+  const dir = tmp();
+  const file = path.join(dir, "wayfinder.cjs");
+  fs.writeFileSync(file, "");
+  if (signer) fs.writeFileSync(path.join(dir, "release-signers"), signer.line + "\n");
+  return file;
+}
+const C_NEW = "c".repeat(40);
+const C_OLD = "b".repeat(40);
 const GIT_ON_MAIN = [
   ["git ls-files", { stdout: "wayfinder.cjs\n" }],
   ["git rev-parse --abbrev-ref HEAD", { stdout: "main\n" }],
@@ -2716,10 +2793,15 @@ const GIT_ON_MAIN = [
   ["git remote", { stdout: "origin\n" }],
   ["git fetch", {}],
 ];
-const BEHIND_2 = [
+// Release v0.44.0 (signed with key, or not) is on main and 2 commits ahead.
+const releaseOut = (key, { version = "0.44.0", name = "v0.44.0" } = {}) => [
+  ["git for-each-ref", { stdout: `v0.43.0\ttag\t${C_OLD}\n${name}\ttag\t${C_NEW}\nv9.9.9-rc1\ttag\t${"d".repeat(40)}\nlatest\tcommit\t\n` }],
+  [`git merge-base --is-ancestor ${C_NEW} refs/remotes/origin/main`, { code: 0 }],
+  [`git merge-base --is-ancestor ${C_NEW} HEAD`, { code: 1 }],
   ["git rev-list --left-right --count", { stdout: "0\t2\n" }],
   ["git log", { stdout: "abc1234\tAdd the thing (0.44.0)\ndef5678\tFix the other thing\n" }],
-  ["git show", { stdout: 'const VERSION = "0.44.0";\n' }],
+  ["git show", { stdout: `const VERSION = "${version}";\n` }],
+  ["git cat-file tag", { stdout: tagText(C_NEW, name, key) }],
 ];
 
 test("update: reports why a copy can't update (no git, zip copy, branch, offline)", async () => {
@@ -2741,91 +2823,183 @@ test("update: reports why a copy can't update (no git, zip copy, branch, offline
   assert.match(o.message, /Could not resolve host/);
   // git is told never to ask for a password.
   assert.equal(off.calls[0].env.GIT_TERMINAL_PROMPT, "0");
-  // The fetch only updates origin/main: nothing else in the copy changes.
-  assert.match(off.calls.find((c) => c.line.startsWith("git fetch")).line, /^git fetch --quiet --no-tags origin \+refs\/heads\/main:refs\/remotes\/origin\/main$/);
+  // The fetch updates origin/main and Wayfinder's own copy of the release
+  // tags: nothing else in the copy changes.
+  assert.equal(off.calls.find((c) => c.line.startsWith("git fetch")).line,
+    "git fetch --quiet --no-tags --prune origin +refs/heads/main:refs/remotes/origin/main +refs/tags/v*:refs/wayfinder/tags/v*");
+  // No release yet.
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ["git for-each-ref", { stdout: "" }]]), version: "1.0.0" });
+  const none = await u.check();
+  assert.equal(none.kind, "no-release");
+  assert.match(none.message, /only signed releases/);
 });
 
-test("update: up to date, available, local changes and own commits", async () => {
-  let u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ["git rev-list", { stdout: "0\t0\n" }]]), version: "1.0.0" });
+test("update: up to date, signed release, no key, bad signature, local changes and own commits", async () => {
+  const key = sshKeyPair();
+  let u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, [`git merge-base --is-ancestor ${C_NEW} HEAD`, { code: 0 }], ...releaseOut(key)]), file: signedCopy(key), version: "0.44.0" });
   let s = await u.check();
   assert.equal(s.kind, "current");
+  assert.match(s.message, /latest release, v0\.44\.0/);
   assert.equal(s.available, false);
-  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: "" }]]), version: "1.0.0" });
+  const runner = gitRunner([...GIT_ON_MAIN, ...releaseOut(key), ["git status", { stdout: "" }]]);
+  u = w.makeUpdater({ runner, file: signedCopy(key), version: "1.0.0" });
   s = await u.check();
-  assert.equal(s.kind, "available");
+  assert.equal(s.kind, "available", s.message);
   assert.equal(s.can, true);
+  assert.equal(s.tag, "v0.44.0");
+  assert.equal(s.target, C_NEW);
   assert.equal(s.behind, 2);
   assert.equal(s.latest, "0.44.0");
   assert.deepEqual(s.commits[0], { hash: "abc1234", subject: "Add the thing (0.44.0)" });
-  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: " M wayfinder.cjs\n M README.md\n" }]]), version: "1.0.0" });
+  // Pre-releases and lightweight tags are not releases.
+  assert.ok(!runner.calls.some((c) => /9\.9\.9|latest/.test(c.line)));
+  // No key in this copy: nothing installs.
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...releaseOut(key), ["git status", { stdout: "" }]]), file: signedCopy(null), version: "1.0.0" });
+  s = await u.check();
+  assert.equal(s.kind, "no-key");
+  assert.equal(s.can, false);
+  assert.match(s.message, /no release signing key in release-signers/);
+  // Unsigned, signed by someone else, or the wrong version inside.
+  for (const [out, re] of [[releaseOut(null), /no SSH signature/], [releaseOut(sshKeyPair()), /isn't in release-signers/],
+    [releaseOut(key, { version: "0.45.0" }), /says version 0\.45\.0, not 0\.44\.0/]]) {
+    u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...out, ["git status", { stdout: "" }]]), file: signedCopy(key), version: "1.0.0" });
+    s = await u.check();
+    assert.equal(s.kind, "unsigned");
+    assert.equal(s.can, false);
+    assert.match(s.message, re);
+    assert.equal((await u.apply()).ok, false);
+  }
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...releaseOut(key), ["git status", { stdout: " M wayfinder.cjs\n M README.md\n" }]]), file: signedCopy(key), version: "1.0.0" });
   s = await u.check();
   assert.equal(s.kind, "dirty");
   assert.equal(s.available, true);
   assert.equal(s.can, false);
   assert.match(s.message, /changed wayfinder\.cjs, README\.md.*won't overwrite/);
   assert.equal((await u.apply()).ok, false);
-  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ["git rev-list", { stdout: "3\t2\n" }], ...BEHIND_2.slice(1)]), version: "1.0.0" });
+  const own = releaseOut(key).map(([p, r]) => (p.startsWith("git rev-list") ? [p, { stdout: "3\t2\n" }] : [p, r]));
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...own]), file: signedCopy(key), version: "1.0.0" });
   s = await u.check();
   assert.equal(s.kind, "diverged");
   assert.equal(s.can, false);
   assert.match(s.message, /3 commits of its own/);
 });
 
-test("update: apply fast-forwards main, and goes back if the new version doesn't start", async () => {
-  let runner = gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}]]);
-  let u = w.makeUpdater({ runner, version: "1.0.0", verify: async () => ({ ok: true, version: "0.44.0" }) });
+test("update: apply fast-forwards to the signed release, and goes back if it doesn't start", async () => {
+  const key = sshKeyPair();
+  const file = signedCopy(key);
+  let runner = gitRunner([...GIT_ON_MAIN, ...releaseOut(key), ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}]]);
+  let u = w.makeUpdater({ runner, file, version: "1.0.0", verify: async () => ({ ok: true, version: "0.44.0" }) });
   let r = await u.apply();
   assert.deepEqual(r, { ok: true, from: "1.0.0", to: "0.44.0", commits: 2 });
-  assert.ok(runner.calls.some((c) => c.line === "git merge --ff-only --quiet refs/remotes/origin/main"));
+  // To the release's commit, not the tip of main.
+  assert.ok(runner.calls.some((c) => c.line === `git merge --ff-only --quiet ${C_NEW}`));
   assert.equal(u.state.kind, "updated");
   // Nothing but fetch, merge --ff-only and reads.
-  for (const c of runner.calls) assert.match(c.line, /^git (ls-files|rev-parse|config --get|remote$|fetch|rev-list|log|show|status|merge --ff-only)/);
-  runner = gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}], ["git reset", {}]]);
-  u = w.makeUpdater({ runner, version: "1.0.0", verify: async () => ({ ok: false, error: "SyntaxError: Unexpected token" }) });
+  for (const c of runner.calls) assert.match(c.line, /^git (ls-files|rev-parse|config --get|remote$|fetch|for-each-ref|merge-base --is-ancestor|cat-file tag|rev-list|log|show|status|merge --ff-only)/);
+  runner = gitRunner([...GIT_ON_MAIN, ...releaseOut(key), ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}], ["git reset", {}]]);
+  u = w.makeUpdater({ runner, file, version: "1.0.0", verify: async () => ({ ok: false, error: "SyntaxError: Unexpected token" }) });
   r = await u.apply();
   assert.equal(r.ok, false);
   assert.match(r.error, /didn't start \(SyntaxError: Unexpected token\), so Wayfinder stayed on 1\.0\.0/);
   assert.ok(runner.calls.some((c) => c.line === "git reset --keep 0ld"));
 });
 
-test("update: a real git clone updates from main", async (t) => {
+// A real git repository (src) with a clone (copy) that Update works on.
+function realGitRepos(t) {
   const { execFileSync, execFile } = require("node:child_process");
-  try { execFileSync("git", ["--version"], { stdio: "ignore" }); } catch { return t.skip("git is not installed"); }
+  try { execFileSync("git", ["--version"], { stdio: "ignore" }); } catch { t.skip("git is not installed"); return null; }
   const root = tmp();
-  const g = (cwd, ...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", ...a], { cwd, stdio: "pipe" }).toString();
+  const g = (cwd, args, input) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main", "-c", "core.autocrlf=false", ...args],
+    { cwd, stdio: "pipe", input }).toString();
   const src = path.join(root, "src");
   fs.mkdirSync(src);
-  g(src, "init", "-q");
+  g(src, ["init", "-q"]);
   const script = (v) => `const VERSION = "${v}";\nif (process.argv[2] === "version") console.log("wayfinder " + VERSION);\n`;
-  fs.writeFileSync(path.join(src, "wayfinder.cjs"), script("1.0.0"));
-  g(src, "add", "."); g(src, "commit", "-q", "-m", "first");
-  g(root, "clone", "-q", src, "copy");
-  const copy = path.join(root, "copy");
-  fs.writeFileSync(path.join(src, "wayfinder.cjs"), script("1.1.0"));
-  g(src, "commit", "-q", "-am", "Newer (1.1.0)");
+  const commit = (v, msg = `Newer (${v})`) => { fs.writeFileSync(path.join(src, "wayfinder.cjs"), script(v)); g(src, ["add", "."]); g(src, ["commit", "-q", "-m", msg]); return g(src, ["rev-parse", "HEAD"]).trim(); };
   const runner = { run: (env, name, args, { timeoutMs = 30000 } = {}) => new Promise((resolve, reject) => {
     execFile(name, args, { env: { ...process.env, ...env }, timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
       if (err && typeof err.code !== "number") return reject(err);
       resolve({ stdout: String(stdout), stderr: String(stderr), code: err ? err.code : 0 });
     });
   }) };
+  return { root, src, g, commit, runner, copy: path.join(root, "copy") };
+}
+
+test("update: a real git clone updates only to signed release tags", async (t) => {
+  const r0 = realGitRepos(t);
+  if (!r0) return;
+  const { root, src, g, commit, runner, copy } = r0;
+  const key = sshKeyPair();
+  fs.writeFileSync(path.join(src, "release-signers"), key.line + "\n");
+  commit("1.0.0", "first");
+  g(root, ["clone", "-q", src, "copy"]);
   const u = w.makeUpdater({ runner, file: path.join(copy, "wayfinder.cjs"), version: "1.0.0" });
+  const tag = (name, c, signer) => {
+    const sha = g(src, ["mktag"], tagText(c, name, signer)).trim();
+    g(src, ["update-ref", `refs/tags/${name}`, sha]);
+  };
+  // Commits with no release tag are never installed.
+  const c11 = commit("1.1.0");
   let s = await u.check();
+  assert.equal(s.kind, "no-release", s.message);
+  // An unsigned tag is not installed either.
+  tag("v1.1.0", c11, null);
+  s = await u.check();
+  assert.equal(s.kind, "unsigned", s.message);
+  // A signed tag is, to the tagged commit even though main has moved on.
+  tag("v1.1.0", c11, key);
+  commit("1.2.0", "Not released yet (1.2.0)");
+  s = await u.check();
   assert.equal(s.kind, "available", s.message);
   assert.equal(s.latest, "1.1.0");
-  assert.equal(s.commits[0].subject, "Newer (1.1.0)");
+  assert.deepEqual(s.commits.map((c) => c.subject), ["Newer (1.1.0)"]);
   const r = await u.apply();
   assert.equal(r.ok, true, r.error);
   assert.equal(r.to, "1.1.0");
   assert.match(fs.readFileSync(path.join(copy, "wayfinder.cjs"), "utf8"), /1\.1\.0/);
+  assert.equal((await u.check()).kind, "current");
+  // The copy's own tags are left alone.
+  assert.equal(g(copy, ["tag", "--list"]).trim(), "");
+  // A newer release signed by someone else, with release-signers changed on
+  // main to trust them, is still refused: this copy's file decides.
+  const other = sshKeyPair();
+  fs.writeFileSync(path.join(src, "release-signers"), other.line + "\n");
+  const c13 = commit("1.3.0");
+  tag("v1.3.0", c13, other);
+  s = await u.check();
+  assert.equal(s.kind, "unsigned", s.message);
+  assert.match(s.message, /isn't in release-signers/);
   // Local changes are never overwritten.
-  fs.writeFileSync(path.join(src, "wayfinder.cjs"), script("1.2.0"));
-  g(src, "commit", "-q", "-am", "Newer (1.2.0)");
+  tag("v1.3.0", c13, key);
   fs.appendFileSync(path.join(copy, "wayfinder.cjs"), "// mine\n");
   s = await u.check();
-  assert.equal(s.kind, "dirty");
+  assert.equal(s.kind, "dirty", s.message);
   assert.equal((await u.apply()).ok, false);
   assert.match(fs.readFileSync(path.join(copy, "wayfinder.cjs"), "utf8"), /\/\/ mine/);
+});
+
+// The same with git's own signing (git tag -s, gpg.format=ssh), where
+// ssh-keygen is installed: checks Wayfinder reads what git really writes.
+test("update: a tag signed by git tag -s with an SSH key is accepted", async (t) => {
+  const { execFileSync } = require("node:child_process");
+  // Not on Windows: OpenSSH there refuses a key file whose permissions it
+  // doesn't like, which says nothing about Wayfinder. Linux CI runs it.
+  if (process.platform === "win32") return t.skip("checked on Linux");
+  try { execFileSync("ssh-keygen", ["-?"], { stdio: "ignore" }); } catch (e) { if (e.code === "ENOENT") return t.skip("ssh-keygen is not installed"); }
+  const r0 = realGitRepos(t);
+  if (!r0) return;
+  const { root, src, g, commit, runner, copy } = r0;
+  const keyFile = path.join(root, "release-key");
+  execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "releases", "-f", keyFile], { stdio: "ignore" });
+  fs.writeFileSync(path.join(src, "release-signers"), "releases " + fs.readFileSync(keyFile + ".pub", "utf8"));
+  commit("1.0.0", "first");
+  g(root, ["clone", "-q", src, "copy"]);
+  commit("1.1.0");
+  g(src, ["-c", "gpg.format=ssh", "-c", `user.signingkey=${keyFile}`, "tag", "-s", "v1.1.0", "-m", "Wayfinder 1.1.0"]);
+  const u = w.makeUpdater({ runner, file: path.join(copy, "wayfinder.cjs"), version: "1.0.0" });
+  const s = await u.check();
+  assert.equal(s.kind, "available", s.message);
+  assert.equal(s.latest, "1.1.0");
 });
 
 async function withQuitUI(extra, fn) {
@@ -2890,8 +3064,9 @@ test("ui: Quit stops the server and can end the open sessions", () => withQuitUI
 }));
 
 test("ui: Update shows on ping, applies, then restarts", async () => {
-  const runner = gitRunner([...GIT_ON_MAIN, ...BEHIND_2, ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}]]);
-  const updater = w.makeUpdater({ runner, version: "test", verify: async () => ({ ok: true, version: "0.44.0" }) });
+  const key = sshKeyPair();
+  const runner = gitRunner([...GIT_ON_MAIN, ...releaseOut(key), ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}]]);
+  const updater = w.makeUpdater({ runner, file: signedCopy(key), version: "test", verify: async () => ({ ok: true, version: "0.44.0" }) });
   await withQuitUI({ updater }, async ({ req, calls, signedIn }) => {
     let ping = JSON.parse((await req("GET", "/api/ping", signedIn)).body);
     assert.equal(ping.update.kind, "unknown");
@@ -2999,7 +3174,8 @@ test("sign-in rebuilds one merged kubeconfig for the client from every signed-in
   assert.match(text, /Works only while the tunnel is open for: eks-dev/);
   assert.match(text, /clusters:\n- cluster:/);
   assert.doesNotMatch(text, /^\s*(token|password|client-key-data):/m);
-  assert.equal(fs.statSync(file).mode & 0o077, 0);
+  // Windows has no owner-only file modes; the folder's ACL is the user's.
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o077, 0);
   // Both cluster files went to kubectl, and each one is the file `kube` writes.
   const merge = r.runner.calls.find((c) => c.line.startsWith("kubectl config view"));
   assert.deepEqual(merge.env.KUBECONFIG.split(path.delimiter), [

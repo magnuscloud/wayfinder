@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.44.0";
+const VERSION = "0.45.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3337,7 +3337,7 @@ const WT_WINDOWS = ["tabs", "new"];
 // wt_reuse: switch = Connect to something already open in a tab of the
 // Wayfinder window switches to that tab; new-tab = always a new tab.
 const WT_REUSE = ["switch", "new-tab"];
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: DEFAULT_ENVIRONMENTS, groups: null, doctor_on_start: true };
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: DEFAULT_ENVIRONMENTS, groups: null, doctor_on_start: true, updates: "on" };
 // A WSL distribution name as `wsl.exe -l` shows it; "" is the default one.
 const WSL_DISTRO = /^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -3405,6 +3405,7 @@ function loadSettings(home) {
   if (!KUBE_PROMPTS.includes(out.kube_prompt)) out.kube_prompt = "short";
   if (!WT_WINDOWS.includes(out.wt_window)) out.wt_window = "tabs";
   if (!WT_REUSE.includes(out.wt_reuse)) out.wt_reuse = "switch";
+  if (out.updates !== "off") out.updates = "on";
   return out;
 }
 
@@ -3425,6 +3426,10 @@ function saveSettings(home, input, platform = process.platform) {
   if (input.doctor_on_start !== undefined) {
     if (typeof input.doctor_on_start !== "boolean") throw new Error("doctor_on_start must be true or false");
     next.doctor_on_start = input.doctor_on_start;
+  }
+  if (input.updates !== undefined) {
+    if (!["on", "off"].includes(input.updates)) throw new Error("updates must be on or off");
+    next.updates = input.updates;
   }
   if (input.wt_window !== undefined) {
     if (!WT_WINDOWS.includes(input.wt_window)) throw new Error(`wt_window must be one of: ${WT_WINDOWS.join(", ")}`);
@@ -4580,15 +4585,23 @@ function openBrowser(url) {
 // over 127.0.0.1 with the browser-session key in <home>/state/ui-session.key
 // (only this user can read it).
 //
-// Update: a copy installed with `git clone` updates itself from main with a
-// fetch and a fast-forward only. It never overwrites anything: a copy on
-// another branch, with changed files, or with commits of its own is left
+// Update: a copy installed with `git clone` updates itself to the newest
+// signed release on main: a tag vX.Y.Z on main, signed with an SSH ed25519
+// key listed in release-signers next to wayfinder.cjs. The copy already
+// installed decides which keys it trusts, so a change pushed to GitHub can't
+// add its own key. Commits on main that no signed tag covers are never
+// installed. Update only fast-forwards and never overwrites anything: a copy
+// on another branch, with changed files, or with commits of its own is left
 // alone, and the UI says why. A copy from a release zip has no git history;
-// it is updated by downloading the new release.
+// it is updated by downloading the new release. The setting `updates off`
+// (or WAYFINDER_UPDATES=off) turns all of this off, checks included.
 // ---------------------------------------------------------------------------
 
 const UPDATE_BRANCH = "main";
 const UPDATE_CHECK_EVERY_MS = 6 * 3600 * 1000;
+// Release tags are fetched into a namespace of Wayfinder's own, so the
+// copy's own tags are never touched.
+const TAG_NS = "refs/wayfinder/tags/";
 // git must never stop to ask for a password: a background UI has no terminal.
 const GIT_ENV = { GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", LC_ALL: "C" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -4613,30 +4626,119 @@ function verifyScript(file) {
   });
 }
 
+// The file, next to wayfinder.cjs, listing the keys whose release tags
+// Update installs. Same format as git's allowed signers file: one key per
+// line, "name ssh-ed25519 AAAA...". Lines starting with # are comments.
+const SIGNERS_FILE = "release-signers";
+const RELEASE_TAG = /^v(\d{1,4})\.(\d{1,4})\.(\d{1,4})$/;
+// Update is off when the settings say so or WAYFINDER_UPDATES is off, 0,
+// false or no (for laptops where someone else manages Wayfinder).
+const updatesOff = (settings, getenv = (k) => process.env[k]) =>
+  /^(off|0|false|no)$/i.test(String(getenv("WAYFINDER_UPDATES") || "").trim()) || !!(settings && settings.updates === "off");
+
+// An SSH wire-format string at off: [value, next offset].
+function sshStr(buf, off) {
+  if (off + 4 > buf.length) throw new Error("truncated");
+  const n = buf.readUInt32BE(off);
+  if (off + 4 + n > buf.length) throw new Error("truncated");
+  return [buf.subarray(off + 4, off + 4 + n), off + 4 + n];
+}
+const sshPut = (b) => { const len = Buffer.alloc(4); len.writeUInt32BE(b.length); return Buffer.concat([len, Buffer.from(b)]); };
+
+// The 32-byte key in an ssh-ed25519 public key blob, or null.
+function ed25519FromBlob(blob) {
+  try {
+    const [type, o] = sshStr(blob, 0);
+    const [key, end] = sshStr(blob, o);
+    return type.toString() === "ssh-ed25519" && key.length === 32 && end === blob.length ? Buffer.from(key) : null;
+  } catch { return null; }
+}
+
+// The ed25519 keys in an allowed signers file. Keys limited to namespaces
+// other than git are left out; other key types are not supported.
+function parseSigners(text) {
+  const keys = [];
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = /(?:^|\s)ssh-ed25519\s+([A-Za-z0-9+/]+={0,2})(?:\s|$)/.exec(line);
+    if (!m) continue;
+    const ns = /namespaces="([^"]*)"/.exec(line.slice(0, m.index));
+    if (ns && !ns[1].split(",").map((x) => x.trim()).includes("git")) continue;
+    const key = ed25519FromBlob(Buffer.from(m[1], "base64"));
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+
+// Checks an SSH signature (what `git tag -s` writes with gpg.format=ssh,
+// made by ssh-keygen -Y sign -n git) over payload, by one of keys.
+function verifySshSignature(payload, armored, keys) {
+  try {
+    const m = /-----BEGIN SSH SIGNATURE-----([\s\S]*?)-----END SSH SIGNATURE-----/.exec(String(armored || ""));
+    if (!m) return { ok: false, error: "it has no SSH signature" };
+    const b = Buffer.from(m[1].replace(/\s+/g, ""), "base64");
+    if (b.length < 10 || b.subarray(0, 6).toString() !== "SSHSIG" || b.readUInt32BE(6) !== 1) return { ok: false, error: "its signature is not in a format Wayfinder reads" };
+    let o = 10, pub, ns, reserved, hashAlg, sig;
+    [pub, o] = sshStr(b, o); [ns, o] = sshStr(b, o); [reserved, o] = sshStr(b, o); [hashAlg, o] = sshStr(b, o); [sig, o] = sshStr(b, o);
+    const key = ed25519FromBlob(pub);
+    if (!key) return { ok: false, error: "it is signed with a key type Wayfinder doesn't accept (use an ed25519 SSH key)" };
+    if (ns.toString() !== "git") return { ok: false, error: "its signature was not made for git" };
+    const alg = hashAlg.toString();
+    if (alg !== "sha512" && alg !== "sha256") return { ok: false, error: "its signature uses an unknown hash" };
+    const [sigType, so] = sshStr(sig, 0);
+    const [sigBytes] = sshStr(sig, so);
+    if (sigType.toString() !== "ssh-ed25519" || sigBytes.length !== 64) return { ok: false, error: "its signature is not an ed25519 signature" };
+    if (!keys.some((k) => k.equals(key))) return { ok: false, error: `it is signed by a key that isn't in ${SIGNERS_FILE}` };
+    const signed = Buffer.concat([Buffer.from("SSHSIG"), sshPut(ns), sshPut(reserved), sshPut(Buffer.from(alg)),
+      sshPut(crypto.createHash(alg).update(payload).digest())]);
+    const pk = crypto.createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.toString("base64url") }, format: "jwk" });
+    return crypto.verify(null, signed, pk, sigBytes) ? { ok: true } : { ok: false, error: "its signature does not match its contents" };
+  } catch (e) {
+    return { ok: false, error: "its signature could not be read (" + e.message + ")" };
+  }
+}
+
+// Splits a raw annotated tag object into what was signed and the signature.
+// git appends the signature after the message; the last one counts.
+function splitSignedTag(text) {
+  const raw = String(text || "");
+  const head = raw.indexOf("\n\n") >= 0 ? raw.slice(0, raw.indexOf("\n\n")) : raw;
+  const name = (/^tag (.+)$/m.exec(head) || [])[1] || "";
+  const re = /^-----BEGIN (?:SSH SIGNATURE|PGP SIGNATURE|PGP MESSAGE|SIGNED MESSAGE)-----/gm;
+  let at = -1, m;
+  while ((m = re.exec(raw))) at = m.index;
+  return at < 0 ? { payload: raw, signature: "", name } : { payload: raw.slice(0, at), signature: raw.slice(at), name };
+}
+
 /**
- * Checks for and applies updates from main.
- * opts: { runner, file (this script), verify, version }
- * state.kind: unknown, no-git, not-git, branch, no-remote, offline, current,
- * available, dirty, diverged, updated or error. state.can is true when
- * apply() would update.
+ * Checks for and applies updates: the newest signed release tag on main.
+ * opts: { runner, file (this script), verify, version, off: () => bool }
+ * state.kind: unknown, off, no-git, not-git, branch, no-remote, offline,
+ * current, no-release, no-key, unsigned, available, dirty, diverged, updated
+ * or error. state.can is true when apply() would update.
  */
 function makeUpdater(opts) {
   const file = opts.file || __filename;
   const dir = path.dirname(file);
   const verify = opts.verify || verifyScript;
   const current = opts.version || VERSION;
+  const isOff = opts.off || (() => false);
   const st = { kind: "unknown", message: "", checked: "", checking: false, available: false, can: false,
-    branch: "", remote: "", ahead: 0, behind: 0, current, latest: "", commits: [] };
+    branch: "", remote: "", ahead: 0, behind: 0, current, latest: "", tag: "", target: "", commits: [] };
   const git = async (args, timeoutMs = 30000) => {
     const r = await opts.runner.run(GIT_ENV, "git", ["-C", dir, ...args], { timeoutMs });
     return { ...r, out: String(r.stdout || "").trim() };
   };
-  const set = (patch) => Object.assign(st, { available: false, can: false, branch: "", remote: "", ahead: 0, behind: 0, latest: "", commits: [],
+  const set = (patch) => Object.assign(st, { available: false, can: false, branch: "", remote: "", ahead: 0, behind: 0, latest: "", tag: "", target: "", commits: [],
     ...patch, current, checked: new Date().toISOString() });
 
   async function doCheck() {
     st.checking = true;
     try {
+      if (isOff()) {
+        return set({ kind: "off", message: "Update is turned off on this laptop (setting updates off, or WAYFINDER_UPDATES=off), so Wayfinder neither checks for nor installs new versions. Whoever manages Wayfinder here installs new releases." });
+      }
       let r;
       try { r = await git(["ls-files", "--full-name", "--", path.basename(file)]); } catch {
         return set({ kind: "no-git", message: "git was not found on this laptop, so Wayfinder can't update itself. Install git, or download the latest release and replace wayfinder.cjs." });
@@ -4657,20 +4759,50 @@ function makeUpdater(opts) {
         return set({ kind: "no-remote", branch, message: `This copy has no remote "${remote}" to update from. Add one with git remote add origin <url>.` });
       }
       const ref = `refs/remotes/${remote}/${UPDATE_BRANCH}`;
-      const f = await git(["fetch", "--quiet", "--no-tags", remote, `+refs/heads/${UPDATE_BRANCH}:${ref}`], 90000);
+      const f = await git(["fetch", "--quiet", "--no-tags", "--prune", remote, `+refs/heads/${UPDATE_BRANCH}:${ref}`, `+refs/tags/v*:${TAG_NS}v*`], 90000);
       if (f.code !== 0) return set({ kind: "offline", branch, remote, message: `Could not check ${remote} for updates: ${gitError(f)}` });
-      const [ahead, behind] = (await git(["rev-list", "--left-right", "--count", `HEAD...${ref}`])).out.split(/\s+/).map((n) => Number(n) || 0);
-      const base = { branch, remote, ahead, behind };
-      if (!behind) {
-        return set({ ...base, kind: "current", message: `You have the latest from ${UPDATE_BRANCH}` + (ahead ? `, plus ${plural(ahead, "commit")} of your own.` : ".") });
+      const base = { branch, remote };
+
+      // The newest release tag that is on main.
+      const list = (await git(["for-each-ref", "--format=%(refname:strip=3)%09%(objecttype)%09%(*objectname)", TAG_NS])).out;
+      const tags = list.split(/\r?\n/).map((l) => l.split("\t"))
+        .filter(([n, t, c]) => RELEASE_TAG.test(n || "") && t === "tag" && /^[0-9a-f]{40,64}$/.test(c || ""))
+        .map(([name, , commit]) => ({ name, commit, v: RELEASE_TAG.exec(name).slice(1).map(Number) }))
+        .sort((a, b) => b.v[0] - a.v[0] || b.v[1] - a.v[1] || b.v[2] - a.v[2]);
+      const ancestor = async (a, b) => (await git(["merge-base", "--is-ancestor", a, b])).code === 0;
+      let release = null;
+      for (const t of tags.slice(0, 20)) if (await ancestor(t.commit, ref)) { release = t; break; }
+      if (!release) {
+        return set({ ...base, kind: "no-release", message: `${remote} has no release tag on ${UPDATE_BRANCH} yet, so there is nothing to update to. Update installs only signed releases (tags vX.Y.Z), never the latest commits.` });
       }
-      const log = (await git(["log", "--format=%h%x09%s", "-n", "15", `HEAD..${ref}`])).out;
+      Object.assign(base, { tag: release.name, target: release.commit });
+      if (await ancestor(release.commit, "HEAD")) {
+        return set({ ...base, kind: "current", message: `You have the latest release, ${release.name}.` });
+      }
+      const [ahead, behind] = (await git(["rev-list", "--left-right", "--count", `HEAD...${release.commit}`])).out.split(/\s+/).map((n) => Number(n) || 0);
+      Object.assign(base, { ahead, behind });
+      const log = (await git(["log", "--format=%h%x09%s", "-n", "15", `HEAD..${release.commit}`])).out;
       base.commits = log ? log.split(/\r?\n/).map((l) => { const i = l.indexOf("\t"); return { hash: l.slice(0, i), subject: l.slice(i + 1).slice(0, 200) }; }) : [];
-      const m = /const VERSION = "([^"]{1,40})"/.exec((await git(["show", `${ref}:${rel}`])).stdout || "");
+      const m = /const VERSION = "([^"]{1,40})"/.exec((await git(["show", `${release.commit}:${rel}`])).stdout || "");
       base.latest = m ? m[1] : "";
-      const news = `${remote}/${UPDATE_BRANCH} has ${plural(behind, "new commit")}`;
+      const news = `Release ${release.name} is out`;
       if (ahead) {
-        return set({ ...base, kind: "diverged", available: true, message: `${news}, but this copy also has ${plural(ahead, "commit")} of its own, so Update can't simply move it forward. Update leaves it alone; merge or rebase by hand.` });
+        return set({ ...base, kind: "diverged", available: true, message: `${news}, but this copy has ${plural(ahead, "commit")} of its own, so Update can't simply move it forward. Update leaves it alone; merge or rebase by hand.` });
+      }
+      // The signature, checked against the keys this copy already trusts.
+      let signers = [];
+      try { signers = parseSigners(fs.readFileSync(path.join(dir, SIGNERS_FILE), "utf8")); } catch { /* none */ }
+      if (!signers.length) {
+        return set({ ...base, kind: "no-key", available: true, message: `${news}, but this copy has no release signing key in ${SIGNERS_FILE}, so Update can't check who made it and won't install it. Add the publisher's key to ${SIGNERS_FILE}, or update by hand with git pull --ff-only.` });
+      }
+      const obj = splitSignedTag((await git(["cat-file", "tag", `${TAG_NS}${release.name}`])).stdout || "");
+      const sig = obj.name === release.name ? verifySshSignature(Buffer.from(obj.payload, "utf8"), obj.signature, signers)
+        : { ok: false, error: "its tag name doesn't match" };
+      if (!sig.ok) {
+        return set({ ...base, kind: "unsigned", available: true, message: `${news}, but Update won't install it: ${sig.error}. Ask whoever publishes Wayfinder.` });
+      }
+      if (base.latest !== release.name.slice(1)) {
+        return set({ ...base, kind: "unsigned", available: true, message: `${news}, but its wayfinder.cjs says version ${base.latest || "(none)"}, not ${release.name.slice(1)}, so Update won't install it.` });
       }
       // Not trimmed: each line starts with two status columns, often " M".
       const files = String((await git(["status", "--porcelain", "--untracked-files=no"])).stdout || "").split(/\r?\n/)
@@ -4678,7 +4810,7 @@ function makeUpdater(opts) {
       if (files.length) {
         return set({ ...base, kind: "dirty", available: true, message: `${news}, but you have changed ${files.slice(0, 5).join(", ")}${files.length > 5 ? ` and ${files.length - 5} more` : ""} in this folder. Update won't overwrite your changes: commit them, or set them aside with git stash, then update.` });
       }
-      return set({ ...base, kind: "available", available: true, can: true, message: `${news}.` });
+      return set({ ...base, kind: "available", available: true, can: true, message: `${news}, signed with a key in ${SIGNERS_FILE}.` });
     } catch (e) {
       return set({ kind: "error", message: "Could not check for updates: " + e.message });
     } finally {
@@ -4695,9 +4827,9 @@ function makeUpdater(opts) {
   async function apply() {
     const s = await check();
     if (!s.can) return { ok: false, error: s.message || "Nothing to update." };
-    const { remote, latest, behind } = s;
+    const { remote, latest, behind, target, tag } = s;
     const old = (await git(["rev-parse", "HEAD"])).out;
-    const merged = await git(["merge", "--ff-only", "--quiet", `refs/remotes/${remote}/${UPDATE_BRANCH}`], 60000);
+    const merged = await git(["merge", "--ff-only", "--quiet", target], 60000);
     if (merged.code !== 0) { await check(); return { ok: false, error: "git could not update this copy: " + gitError(merged) }; }
     const v = await verify(file);
     if (!v.ok) {
@@ -4707,7 +4839,7 @@ function makeUpdater(opts) {
       return { ok: false, error: `The new version didn't start (${v.error}), so Wayfinder stayed on ${current}.` };
     }
     const to = v.version || latest;
-    set({ kind: "updated", branch: UPDATE_BRANCH, remote, latest: to, message: `Updated to ${to}. Restart Wayfinder to use it.` });
+    set({ kind: "updated", branch: UPDATE_BRANCH, remote, latest: to, tag, message: `Updated to ${to}. Restart Wayfinder to use it.` });
     return { ok: true, from: current, to, commits: behind };
   }
 
@@ -7771,9 +7903,9 @@ function uiBrowserApp() {
     }
   }
 
-  // Update (top bar): shows when main has newer commits; updates this copy
-  // with git and restarts Wayfinder. The server checks main now and then;
-  // pressing Update checks again first.
+  // Update (top bar): shows when a new signed release is on main; updates
+  // this copy with git and restarts Wayfinder. The server checks now and
+  // then (unless Update is turned off); pressing Update checks again first.
   let updateSeen = "";
   function showUpdate(u) {
     const sig = JSON.stringify(u || null);
@@ -7783,7 +7915,8 @@ function uiBrowserApp() {
     const has = !!(u && u.available);
     b.classList.toggle("has-update", has);
     b.textContent = has ? "Update" + (u.behind ? " (" + u.behind + " new)" : "") : "Update";
-    b.title = has ? "A newer Wayfinder is on main" + (u.latest ? ": " + u.latest : "") : "Check for a newer Wayfinder on main";
+    b.title = u && u.kind === "off" ? "Update is turned off on this laptop"
+      : has ? "A new signed release of Wayfinder" + (u.latest ? ": " + u.latest : "") : "Check for a new signed release of Wayfinder";
   }
 
   async function openUpdate() {
@@ -7807,8 +7940,8 @@ function uiBrowserApp() {
     }
     const to = u.latest && u.latest !== u.current ? " to " + u.latest : "";
     const title = u.can ? "Update Wayfinder" + to + "?" : u.kind === "current" ? "Wayfinder is up to date"
-      : u.kind === "updated" ? "Wayfinder was updated" : u.available ? "An update is on main" : "Update isn't available here";
-    const text = u.can ? u.message + " Update gets them from main and restarts Wayfinder (" + u.current + to + "). Open terminal windows and tunnels keep running."
+      : u.kind === "updated" ? "Wayfinder was updated" : u.kind === "off" ? "Update is turned off" : u.available ? "A new release is out" : "Update isn't available here";
+    const text = u.can ? u.message + " Update installs it and restarts Wayfinder (" + u.current + to + "). Open terminal windows and tunnels keep running."
       : (u.kind === "current" ? "This is Wayfinder " + u.current + ". " : "") + u.message;
     modal({ title, text, body, noOk: !u.can, okLabel: "Update now", onOk: async () => {
       $("modal-ok").textContent = "Updating...";
@@ -8146,7 +8279,8 @@ async function main(argv, io) {
         const session = loadUiSessionKey(h, fresh);
         server = await startUI({ port, token, session, instance: crypto.randomBytes(8).toString("hex"), onTab: () => { tabSeen = true; },
           doctorOnStart: loadSettings(h).doctor_on_start !== false, background: detached, onQuit, restart,
-          updater: io.updater === undefined ? makeUpdater({ runner: deps().runner, version: VERSION }) : io.updater,
+          updater: io.updater === undefined ? makeUpdater({ runner: deps().runner, version: VERSION,
+            off: () => updatesOff(loadSettings(h), io.getenv) }) : io.updater,
           updateCheckOnStart: io.updateCheckOnStart !== false,
           home: h, deps: deps(), version: VERSION }, io.noReplace ? null : (m) => io.out(m));
       } catch (e) {
@@ -8218,12 +8352,13 @@ async function main(argv, io) {
         io.out(`wt-window: ${view.settings.wt_window}   (tabs: every Connect is a tab in one Windows Terminal window, new: a new window each time)\n`);
         io.out(`wt-reuse: ${view.settings.wt_reuse}   (switch: Connect to something already open switches to its tab, new-tab: always a new tab)\n`);
         io.out(`kube-prompt: ${view.settings.kube_prompt}   (short: [cluster] folder$, full: [cluster] + your prompt, off: your prompt)\n`);
+        io.out(`updates: ${updatesOff(view.settings, io.getenv) ? "off" : "on"}   (on: the UI checks for signed releases and offers Update, off: no checks${updatesOff({}, io.getenv) ? "; WAYFINDER_UPDATES=off is set" : ""})\n`);
         if (view.wslWindow) io.out(`${view.platform === "win32" ? "UI Connect for Kubernetes opens" : "UI Connect and Sign in open (WSL)"}: ${view.wslWindow}\n`);
         io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>" +
           (view.platform === "win32" ? "   or   settings wsl-distro <name|default>" : "") + "\n");
         return 0;
       }
-      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt", "wt-window", "wt-reuse"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt|wt-window|wt-reuse <choice>]\n"); return 2; }
+      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt", "wt-window", "wt-reuse", "updates"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt|wt-window|wt-reuse|updates <choice>]\n"); return 2; }
       try {
         const key = { "wsl-distro": "wsl_distro", "kube-prompt": "kube_prompt", "wt-window": "wt_window", "wt-reuse": "wt_reuse" }[args[0]] || args[0];
         const saved = saveSettings(home(), { [key]: args[1] });
@@ -8362,7 +8497,7 @@ module.exports = {
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, checkGroups, groupsInUse, rememberGroups, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
   findByNameTags, pickByNameTag, resolveInstance, searchInstances, listSsmInstances, searchClusters,
-  makeUpdater, readUiLock, writeTicket, takeTicket,
+  makeUpdater, readUiLock, writeTicket, takeTicket, parseSigners, verifySshSignature, splitSignedTag, updatesOff,
 };
 
 if (require.main === module) {
