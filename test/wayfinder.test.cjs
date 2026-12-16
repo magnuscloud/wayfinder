@@ -507,7 +507,8 @@ test("ssh on prod needs a reason and is audited", async () => {
 
   r = await cli(["ssh", "acme-prod", "web-01"], home, { prompt: async () => "INC-42 checking logs" });
   assert.equal(r.code, 0, r.err);
-  assert.equal(r.runner.interactiveCalls[0].line, "aws ssm start-session --target i-0abc1234def567890");
+  // The reason also goes to AWS, so CloudTrail records it.
+  assert.equal(r.runner.interactiveCalls[0].line, "aws ssm start-session --target i-0abc1234def567890 --reason INC-42 checking logs");
   const audit = fs.readFileSync(path.join(home, "audit.log"), "utf8").trim().split("\n").map(JSON.parse);
   assert.equal(audit.length, 1);
   assert.equal(audit[0].action, "ssh");
@@ -546,6 +547,22 @@ test("db ssm-forward: secret password and port-forward tunnel", async () => {
   assert.match(tunnel, /^aws ssm start-session --target i-0fed9876cba543210 --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters host=billing\.abcdefghij\.ap-south-1\.rds\.amazonaws\.com,portNumber=3306,localPortNumber=\d+$/);
 });
 
+test("a reason given for a tunnel goes to AWS with the session", async () => {
+  const caller = JSON.stringify({ Account: "111111111111", Arn: "arn:aws:sts::111111111111:assumed-role/DeveloperAccess/me" });
+  let r = await cli(["db", "acme-dev", "billing-db", "--reason", "CHG-3 schema check"], cliHome(), {
+    runner: fakeRunner([["aws sts", { stdout: caller }],
+      ["aws secretsmanager get-secret-value", { stdout: JSON.stringify({ username: "billing_ro", password: "s3cr3t" }) }]]),
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.runner.interactiveCalls[0].line, /localPortNumber=\d+ --reason CHG-3 schema check$/);
+  r = await cli(["kube", "acme-dev", "eks-dev", "--reason", "CHG-4"], cliHome(), {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_DEV }], ["aws eks describe-cluster", { stdout: EKS_FULL }]]),
+    waitForPort: async () => true,
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.runner.backgroundCalls[0].line, /localPortNumber=\d+ --reason CHG-4$/);
+});
+
 test("not signed in with SSO starts sign-in first", async () => {
   let n = 0;
   const runner = fakeRunner([]);
@@ -573,7 +590,7 @@ test("not signed in with STS asks for credentials in an interactive window", asy
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /Paste the temporary credentials/);
   assert.match(fs.readFileSync(path.join(home, "state", "acme", "aws", "credentials"), "utf8"), /\[acme-prod\]/);
-  assert.equal(runner.interactiveCalls[0].line, "aws ssm start-session --target i-0abc1234def567890");
+  assert.equal(runner.interactiveCalls[0].line, "aws ssm start-session --target i-0abc1234def567890 --reason x");
 });
 
 test("not signed in with STS and no terminal says how to sign in", async () => {
@@ -592,7 +609,10 @@ test("launchTerminal refuses unsafe arguments", () => {
 async function withUI2(home, fn, runner = healthy()) {
   const launched = [];
   const handler = w.createUIHandler({ port: 9000, token: TOKEN, home, version: "test",
-    deps: { home, runner, net: fakeNet(), getenv: () => undefined, launchTerminal: (args, env, choice) => launched.push({ args, env, choice }) } });
+    // A fixed terminal choice, so a test machine with Windows Terminal (the
+    // Windows CI runners) does not add --tab arguments.
+    deps: { home, runner, net: fakeNet(), getenv: () => undefined, windowFor: (settings) => ({ choice: settings.terminal, options: {} }),
+      launchTerminal: (args, env, choice) => launched.push({ args, env, choice }) } });
   const server = http.createServer(handler);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
@@ -617,18 +637,55 @@ test("ui: connect opens a terminal, prod needs a reason, audit is written", asyn
     assert.equal(r.body.needsReason, true);
     r = await post("/api/connect", { account: "acme-prod", resource: "web-01", reason: "INC-7\nmore" });
     assert.equal(r.status, 200);
-    assert.deepEqual(launched[0].args, ["ssh", "acme-prod", "web-01", "--audited", "--pause"]);
+    const a0 = launched[0].args;
+    assert.deepEqual([...a0.slice(0, 4), a0[5]], ["ssh", "acme-prod", "web-01", "--ticket", "--pause"]);
+    assert.match(a0[4], /^[0-9a-f]{32}$/);
     assert.equal(launched[0].env.WAYFINDER_HOME, home);
     r = await post("/api/connect", { account: "acme-dev", resource: "billing-db" });
     assert.equal(r.status, 200);
     assert.equal(launched[1].args[0], "db");
     r = await post("/api/connect", { account: "acme-dev", resource: "eks-dev" });
     assert.equal(r.status, 200);
-    assert.deepEqual(launched[2].args, ["kube", "acme-dev", "eks-dev", "--audited", "--pause"]);
+    assert.equal(launched[2].args[3], "--ticket");
+    // The UI writes no audit line itself: the terminal's command does, from the ticket.
+    assert.equal(fs.existsSync(path.join(home, "audit.log")), false);
+    let t = await cli(a0.filter((x) => x !== "--pause"), home);
+    assert.equal(t.code, 0, t.err);
+    assert.equal(t.runner.interactiveCalls[0].line, "aws ssm start-session --target i-0abc1234def567890 --reason INC-7 more");
     const audit = fs.readFileSync(path.join(home, "audit.log"), "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(audit.length, 1);
     assert.equal(audit[0].reason, "INC-7 more");
     assert.equal(audit[0].via, "ui");
+    // A ticket works once, and only for what it was made for.
+    t = await cli(a0.filter((x) => x !== "--pause"), home);
+    assert.equal(t.code, 1);
+    assert.match(t.err, /expired or does not match/);
+    const a2 = launched[2].args;
+    t = await cli(["db", "acme-dev", "billing-db", "--ticket", a2[4]], home);
+    assert.equal(t.code, 1);
+    assert.match(t.err, /expired or does not match/);
   });
+});
+
+test("there is no flag that skips the production reason", async () => {
+  const home = cliHome();
+  let r = await cli(["ssh", "acme-prod", "web-01", "--audited"], home);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /unknown option --audited/);
+  // A made-up or expired ticket opens nothing.
+  r = await cli(["ssh", "acme-prod", "web-01", "--ticket", "0".repeat(32)], home);
+  assert.equal(r.code, 1);
+  assert.equal(r.runner.interactiveCalls.length, 0);
+  const id = w.writeTicket(home, { account: "acme-prod", resource: "web-01", action: "ssh", reason: "CHG-9" }, Date.now() - 10 * 60 * 1000);
+  r = await cli(["ssh", "acme-prod", "web-01", "--ticket", id], home);
+  assert.equal(r.code, 1);
+  assert.equal(r.runner.interactiveCalls.length, 0);
+  // A ticket with no reason still asks for one on production.
+  const id2 = w.writeTicket(home, { account: "acme-prod", resource: "web-01", action: "ssh", reason: "" });
+  r = await cli(["ssh", "acme-prod", "web-01", "--ticket", id2], home);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /reason is required/);
+  assert.equal(fs.existsSync(path.join(home, "audit.log")), false);
 });
 
 test("ui: SSO sign-in opens a terminal; whoami reports the identity", async () => {
@@ -859,10 +916,21 @@ test("ui profiles: a broken file is reported, the others still load", async () =
 
 test("written YAML round-trips and cannot be broken by values", () => {
   const c = w.loadClientFile(EXAMPLE);
-  c.resources[0].group = 'Web "tier"\nclient: evil # x';
+  c.resources[0].group = 'Web "tier" client: evil # x';
   const back = w.parseClient(w.clientToYaml(c));
   assert.equal(back.client, "acme");
   assert.equal(back.resources[0].group, c.resources[0].group);
+  // Line breaks and other control characters are refused outright.
+  c.resources[0].group = "Web\nclient: evil";
+  assert.throws(() => w.parseClient(w.clientToYaml(c)), /resources\[0\]\.group: must not contain line breaks/);
+});
+
+test("an SSO start URL with a line break cannot add lines to the AWS config", () => {
+  const text = fs.readFileSync(EXAMPLE, "utf8").replace(/start_url: .*/, 'start_url: "https://acme.awsapps.com/start\\n[profile x]\\ncredential_process = calc.exe"');
+  assert.throws(() => w.parseClient(text), /start_url: must not contain line breaks/);
+  for (const bad of ["https://acme.awsapps.com/st art", "https://acme.awsapps.com/start\t"]) {
+    assert.throws(() => w.parseClient(fs.readFileSync(EXAMPLE, "utf8").replace(/start_url: .*/, `start_url: ${JSON.stringify(bad)}`)), /start_url/);
+  }
 });
 
 // ---------- step 3: kube ----------
@@ -1278,7 +1346,7 @@ test("ui: Azure and GCP clients save without auth, sign in and connect through t
     assert.deepEqual(launched[0].args, ["login", "globex-gcp-dev", "--pause"]);
     const conn = await post("/api/connect", { account: "globex-gcp-dev", resource: "gke-dev" });
     assert.equal(conn.body.action, "kube");
-    assert.deepEqual(launched[1].args, ["kube", "globex-gcp-dev", "gke-dev", "--audited", "--pause"]);
+    assert.deepEqual(launched[1].args.slice(0, 4), ["kube", "globex-gcp-dev", "gke-dev", "--ticket"]);
   });
 });
 
@@ -2585,7 +2653,8 @@ test("tabs: records of running tabs give the order; dead and failed ones are not
   assert.equal(w.findTab(tabs, "kube/x/two"), -1);
   assert.equal(w.findTab(tabs, "ssh/x/three"), -1);
   assert.equal(w.startTab(home, "../x", "k"), null);
-  assert.equal(w.tabKey(["kube", "acme", "eks", "--audited", "--pause"]), "kube/acme/eks");
+  assert.equal(w.tabKey(["kube", "acme", "eks", "--ticket", "0123456789abcdef0123456789abcdef", "--pause"]), "kube/acme/eks");
+  assert.equal(w.tabKey(["kube", "acme", "eks", "--pause", "--tab", "t1"]), "kube/acme/eks");
   ta.end(); tb.end(); tc.end();
   assert.deepEqual(w.listTabs(home, () => true), []);
 });

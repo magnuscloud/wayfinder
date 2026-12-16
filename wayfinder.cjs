@@ -274,6 +274,19 @@ function isObj(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+// Where in a parsed client file a string holds a control character (line
+// breaks, tabs, NUL), as "accounts[0].role"-style paths.
+function controlCharPaths(v, where = "", out = []) {
+  if (typeof v === "string") {
+    if (/[\x00-\x1f\x7f]/.test(v)) out.push(where || "value");
+  } else if (Array.isArray(v)) {
+    v.forEach((x, i) => controlCharPaths(x, `${where}[${i}]`, out));
+  } else if (v && typeof v === "object") {
+    for (const k of Object.keys(v)) controlCharPaths(v[k], where ? `${where}.${k}` : k, out);
+  }
+  return out;
+}
+
 function validateClient(c) {
   const errs = [];
   const add = (m) => errs.push(m);
@@ -283,6 +296,10 @@ function validateClient(c) {
   const str = (v) => (typeof v === "string" ? v : v === undefined || v === null ? "" : String(v));
 
   if (!isObj(c)) throw new ValidationError(["the file must be a map of keys (version, client, auth, ...)"]);
+  // Values end up in generated files (AWS config, kubeconfigs, scripts), so
+  // none may hold a line break or other control character: one would let a
+  // shared client file add its own lines to those files.
+  for (const where of controlCharPaths(c)) add(`${where}: must not contain line breaks or other control characters`);
   unknown(c, KEYS.client, "top level");
   if (c.version !== SCHEMA_VERSION) add(`version must be ${SCHEMA_VERSION}, got ${JSON.stringify(c.version)}`);
   if (!RE.name.test(str(c.client))) add(`client "${str(c.client)}" must be lowercase letters, digits and dashes`);
@@ -302,8 +319,11 @@ function validateClient(c) {
       unknown(auth.sso, KEYS.sso, "auth.sso");
       let ok = false;
       try {
-        const u = new URL(str(auth.sso.start_url));
-        ok = u.protocol === "https:" && !!u.hostname;
+        // new URL() silently drops tabs and line breaks, so check the text
+        // itself too: it is written as-is into the AWS config.
+        const raw = str(auth.sso.start_url);
+        const u = new URL(raw);
+        ok = u.protocol === "https:" && !!u.hostname && !/[\s\x00-\x1f\x7f]/.test(raw);
       } catch { /* not a URL */ }
       if (!ok) add("auth.sso.start_url must be an https URL");
       if (!RE.region.test(str(auth.sso.region))) add(`auth.sso.region "${str(auth.sso.region)}" is not an AWS region`);
@@ -1741,7 +1761,14 @@ const pendingTabs = new Map(); // home -> [{ id, key, at }] launched, not yet ru
 const newTabId = () => `t${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
 const tabSeq = (id) => Number(String(id).slice(1).split("-")[0]);
 // What a tab is showing: the command and its names (not its flags).
-const tabKey = (args) => args.filter((a) => !a.startsWith("--")).join("/");
+const tabKey = (args) => {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--ticket" || args[i] === "--tab") { i++; continue; }
+    if (!args[i].startsWith("--")) out.push(args[i]);
+  }
+  return out.join("/");
+};
 
 // This command's tab record. update({failed: true}) keeps its place in the
 // window's order but stops it from being switched to; end() removes it.
@@ -1906,22 +1933,69 @@ async function dbCredentials(deps, env, account, res) {
   return { user: res.db_user, password: out.stdout.trim(), kind: "IAM auth token (valid for 15 minutes)" };
 }
 
+// The UI hands a connection's reason to the terminal it opens through a
+// one-time ticket in <home>/state/tickets: the terminal's own command then
+// checks it, asks for a reason if production still lacks one, and writes the
+// audit line itself. There is no flag that skips this.
+const ticketsDir = (home) => path.join(home, "state", "tickets");
+const TICKET_RE = /^[0-9a-f]{32}$/;
+const TICKET_TTL_MS = 5 * 60 * 1000;
+
+function writeTicket(home, t, now = Date.now()) {
+  const dir = ticketsDir(home);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Old tickets whose terminal never started.
+  try {
+    for (const n of fs.readdirSync(dir)) {
+      const f = path.join(dir, n);
+      try { if (now - fs.statSync(f).mtimeMs > TICKET_TTL_MS) fs.unlinkSync(f); } catch { /* gone */ }
+    }
+  } catch { /* none */ }
+  const id = crypto.randomBytes(16).toString("hex");
+  fs.writeFileSync(path.join(dir, `${id}.json`), JSON.stringify({ ...t, expires: now + TICKET_TTL_MS }), { mode: 0o600, flag: "wx" });
+  return id;
+}
+
+// Reads and removes a ticket. null when it is unknown, used or expired.
+function takeTicket(home, id, now = Date.now()) {
+  if (!TICKET_RE.test(String(id || ""))) return null;
+  const file = path.join(ticketsDir(home), `${id}.json`);
+  let t;
+  try { t = JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+  try { fs.unlinkSync(file); } catch { /* already taken */ }
+  return isObj(t) && Number.isFinite(t.expires) && t.expires >= now ? t : null;
+}
+
 // Asks for a reason on production accounts and writes the audit log.
-// Resolves false when the user gives no reason.
+// Resolves the reason ("" when none was needed), or null when the
+// connection must not go ahead.
 async function confirmAndAudit(deps, io, opts, client, account, res, action) {
-  if (opts.audited) return true; // the UI already asked and logged
-  let reason = "";
+  let reason = cleanReason(opts.reason);
+  let via;
+  if (opts.ticket) {
+    const t = takeTicket(deps.home, opts.ticket);
+    if (!t || t.account !== account.name || t.resource !== (res ? res.name : undefined) || t.action !== action) {
+      io.err("This connection request has expired or does not match. Connect again from the Wayfinder UI. Nothing was opened.\n");
+      return null;
+    }
+    reason = cleanReason(t.reason) || reason;
+    via = "ui";
+  }
   if (isProd(account, prodEnvs(deps.home))) {
     io.out(`\n${account.name} is a PRODUCTION account.\n`);
-    reason = cleanReason(opts.reason || await io.prompt("Reason or ticket for this connection: "));
+    if (!reason) reason = cleanReason(await io.prompt("Reason or ticket for this connection: "));
     if (!reason) {
       io.err("A reason is required for production. Nothing was opened.\n");
-      return false;
+      return null;
     }
   }
-  auditLog(deps.home, { client: client.client, account: account.name, resource: res ? res.name : undefined, action, reason: reason || undefined });
-  return true;
+  auditLog(deps.home, { client: client.client, account: account.name, resource: res ? res.name : undefined, action, reason: reason || undefined, via });
+  return reason;
 }
+
+// Extra arguments for aws ssm start-session: the reason goes to AWS too, so
+// CloudTrail records it on the client's side, not only on this laptop.
+const ssmReason = (reason) => (reason ? ["--reason", reason] : []);
 
 async function ensureSignedIn(deps, io, client, account) {
   const who = await whoAmI(deps, client, account);
@@ -1978,13 +2052,14 @@ async function sshCommand(deps, io, opts, client, account, res) {
     return 2;
   }
   if (res.type !== "ec2") return sshCloud(deps, io, opts, client, account, res);
-  if (!await confirmAndAudit(deps, io, opts, client, account, res, "ssh")) return 1;
+  const reason = await confirmAndAudit(deps, io, opts, client, account, res, "ssh");
+  if (reason === null) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
   const target = await instanceIdFor(deps, io, env, account, ec2Ref(res));
   if (!target) return 1;
   io.out(`Opening a shell on ${res.name} (${target}) in ${account.name}. Type exit to close it.\n`);
-  const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", target]);
+  const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", target, ...ssmReason(reason)]);
   if (code !== 0) io.err(`The session ended with an error. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
   return code === 0 ? 0 : 1;
 }
@@ -1995,7 +2070,8 @@ async function dbCommand(deps, io, opts, client, account, res) {
     return 2;
   }
   if (res.type !== "rds") return dbCloud(deps, io, opts, client, account, res);
-  if (!await confirmAndAudit(deps, io, opts, client, account, res, "db")) return 1;
+  const reason = await confirmAndAudit(deps, io, opts, client, account, res, "db");
+  if (reason === null) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
 
@@ -2031,7 +2107,7 @@ async function dbCommand(deps, io, opts, client, account, res) {
   io.out(`\nOpening a tunnel through ${via}. Keep this window open while you work; press Ctrl+C to close the tunnel.\n\n`);
   const code = await deps.runner.interactive(env, "aws", ["ssm", "start-session", "--target", via,
     "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
-    "--parameters", `host=${res.endpoint},portNumber=${res.port},localPortNumber=${port}`]);
+    "--parameters", `host=${res.endpoint},portNumber=${res.port},localPortNumber=${port}`, ...ssmReason(reason)]);
   if (code !== 0) io.err(`The tunnel closed with an error. Run: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
   return code === 0 ? 0 : 1;
 }
@@ -2233,7 +2309,8 @@ async function kubeCommand(deps, io, opts, client, account, res) {
     return 2;
   }
   if (res.type !== "eks") return kubeCloud(deps, io, opts, client, account, res);
-  if (!await confirmAndAudit(deps, io, opts, client, account, res, "kube")) return 1;
+  const reason = await confirmAndAudit(deps, io, opts, client, account, res, "kube");
+  if (reason === null) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const env = awsEnv(writeAwsConfig(deps.home, client), account);
   const cluster = await describeCluster(deps, env, res);
@@ -2251,7 +2328,7 @@ async function kubeCommand(deps, io, opts, client, account, res) {
       io.out(`Opening a tunnel to the ${res.cluster} API through ${via} on localhost:${port}...\n`);
       tunnel = deps.runner.background(env, "aws", ["ssm", "start-session", "--target", via,
         "--document-name", "AWS-StartPortForwardingSessionToRemoteHost",
-        "--parameters", `host=${cluster.endpoint},portNumber=443,localPortNumber=${port}`]);
+        "--parameters", `host=${cluster.endpoint},portNumber=443,localPortNumber=${port}`, ...ssmReason(reason)]);
       if (!await (deps.waitForPort || waitForPort)(port, 30000)) {
         tunnel.stop();
         tunnelFailed(io, tunnel, account, res);
@@ -2486,7 +2563,8 @@ async function loginCloud(deps, io, client, account, opts = {}) {
 }
 
 async function sshCloud(deps, io, opts, client, account, res) {
-  if (!await confirmAndAudit(deps, io, opts, client, account, res, "ssh")) return 1;
+  const reason = await confirmAndAudit(deps, io, opts, client, account, res, "ssh");
+  if (reason === null) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const env = cloudEnv(deps, client, account);
   const windows = res.os === "windows";
@@ -2548,7 +2626,8 @@ async function cloudDbToken(deps, env, account, res) {
 }
 
 async function dbCloud(deps, io, opts, client, account, res) {
-  if (!await confirmAndAudit(deps, io, opts, client, account, res, "db")) return 1;
+  const reason = await confirmAndAudit(deps, io, opts, client, account, res, "db");
+  if (reason === null) return 1;
   const token = res.db_auth === "token";
   const vm = jumpVmOf(client, account, res);
   const host = vm ? "localhost" : res.endpoint;
@@ -2628,7 +2707,8 @@ async function cloudKubeconfig(deps, io, client, account, res) {
 }
 
 async function kubeCloud(deps, io, opts, client, account, res) {
-  if (!await confirmAndAudit(deps, io, opts, client, account, res, "kube")) return 1;
+  const reason = await confirmAndAudit(deps, io, opts, client, account, res, "kube");
+  if (reason === null) return 1;
   if (!await ensureSignedIn(deps, io, client, account)) return 1;
   const got = await cloudKubeconfig(deps, io, client, account, res);
   if (got.error) {
@@ -4276,10 +4356,12 @@ function createUIHandler(opts) {
           const action = ACTION_BY_TYPE[target.type];
           const reason = cleanReason(body.reason);
           if (isProd(account, prodEnvs(opts.home)) && !reason) return json(res, 400, { error: "a reason is required for production", needsReason: true });
-          auditLog(opts.home, { client: client.client, account: account.name, resource: target.name, action, reason: reason || undefined, via: "ui" });
           const prod = isProd(account, prodEnvs(opts.home));
           const look = { prod, title: windowTitle(action, target, account, prod) };
-          try { launch([action, account.name, target.name, "--audited", "--pause"], termEnv, look); } catch (e) { return json(res, 500, { error: e.message }); }
+          // The terminal's own command checks the ticket and writes the audit line.
+          let ticket;
+          try { ticket = writeTicket(opts.home, { account: account.name, resource: target.name, action, reason }); } catch (e) { return json(res, 500, { error: e.message }); }
+          try { launch([action, account.name, target.name, "--ticket", ticket, "--pause"], termEnv, look); } catch (e) { return json(res, 500, { error: e.message }); }
           if (switched) return json(res, 200, { ok: true, action, window: windowNote, switched: true, message: `${target.name} is already open: switched to its tab in the Wayfinder window. If that is the wrong tab, set "When it is already open" to "Open another tab" in Settings > Terminal.` });
           const shown = windowNote && action !== "kube" ? ` (${windowNote.replace(/\.$/, "")})` : "";
           return json(res, 200, { ok: true, action, window: windowNote,
@@ -8195,7 +8277,7 @@ async function main(argv, io) {
     case "ssh":
     case "db":
     case "kube": {
-      const flags = { reason: "", showPassword: false, audited: false, pause: false, print: false, deviceCode: false, shell: "" };
+      const flags = { reason: "", ticket: "", showPassword: false, pause: false, print: false, deviceCode: false, shell: "" };
       const pos = [];
       for (let i = 0; i < args.length; i++) {
         const a = args[i];
@@ -8209,7 +8291,7 @@ async function main(argv, io) {
           const allowed = SHELL_CHOICES[platformKey(process.platform)].map((c) => c[0]);
           if (!allowed.includes(flags.shell)) { io.err(`--shell must be one of: ${allowed.join(", ")}\n`); return 2; }
         }
-        else if (a === "--audited") flags.audited = true;
+        else if (a === "--ticket" && cmd !== "login") flags.ticket = args[++i] || "";
         else if (a === "--pause") flags.pause = true;
         else if (a === "--tab") flags.tab = args[++i] || "";
         else if (a.startsWith("-")) { io.err(`unknown option ${a}\n`); return 2; }
@@ -8280,7 +8362,7 @@ module.exports = {
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, checkGroups, groupsInUse, rememberGroups, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
   findByNameTags, pickByNameTag, resolveInstance, searchInstances, listSsmInstances, searchClusters,
-  makeUpdater, readUiLock,
+  makeUpdater, readUiLock, writeTicket, takeTicket,
 };
 
 if (require.main === module) {

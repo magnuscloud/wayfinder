@@ -401,7 +401,10 @@ your WSL version and settings), so in WSL the window is the reliable choice.
   sets `local_port`.
 - **Production accounts** (`env: prod`, on any cloud) ask for a reason or
   ticket before `ssh`, `db` and `kube` (or pass `--reason "INC-123"`).
-  Every connection is written to `<home>/audit.log` as one JSON line.
+  There is no flag that skips it. Every connection is written to
+  `<home>/audit.log` as one JSON line, and on AWS the reason is also sent
+  with the SSM session (`aws ssm start-session --reason`), so CloudTrail
+  records it.
 
 If your laptop reaches the clouds through a proxy, set it for the session
 first: `$env:HTTPS_PROXY = "http://proxy.example:8080"`.
