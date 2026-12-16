@@ -384,6 +384,21 @@ your WSL version and settings), so in WSL the window is the reliable choice.
   `https://localhost:<port>` with `tls-server-name` set so certificate
   checks still pass, and closes the tunnel when you leave the shell.
   `--print` only writes the kubeconfig and prints the `$env:KUBECONFIG` line.
+- **Merged kubeconfig per client** (0.44): every time you sign in to a client
+  (`login`, Sign in in the UI, or a command that has to sign in), Wayfinder
+  rebuilds one kubeconfig with every cluster of the accounts you just signed
+  in to: `<home>/kubeconfigs/merged/<client>.yaml` (for example
+  `C:\Users\<you>\.wayfinder\kubeconfigs\merged\acme.yaml`, or
+  `~/.wayfinder/kubeconfigs/merged/acme.yaml` in WSL). Point k-vista at that
+  path and it sees every cluster with no manual merge. The per-cluster files
+  above are still written and still used by `kube`. The merge uses `kubectl`
+  (`kubectl config view --merge --flatten`), so kubectl must be installed; if
+  it is not, the sign-in still works and Wayfinder says so. The file holds no
+  tokens (EKS and AKS/GKE entries sign in through `aws`, `kubelogin` or the GKE
+  plugin). Clusters in `ssm-forward` mode or behind Azure Bastion point at
+  `localhost` and work only while their tunnel is open: start it with
+  `kube <account> <resource>`. The tunnel uses port 16443 unless the resource
+  sets `local_port`.
 - **Production accounts** (`env: prod`, on any cloud) ask for a reason or
   ticket before `ssh`, `db` and `kube` (or pass `--reason "INC-123"`).
   Every connection is written to `<home>/audit.log` as one JSON line.

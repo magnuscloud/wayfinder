@@ -2911,3 +2911,68 @@ test("stop leaves a UI from another Wayfinder folder alone", async () => {
     assert.match(r.err, /another Wayfinder folder/);
   } finally { other.close(); }
 });
+
+// ---------- merged kubeconfig for a client ----------
+
+const KUBECTL_MERGED = "apiVersion: v1\nclusters:\n- cluster:\n    server: https://ABC123.gr7.ap-south-1.eks.amazonaws.com\n  name: acme-prod-eks-main\nkind: Config\n";
+
+test("sign-in rebuilds one merged kubeconfig for the client from every signed-in cluster", async () => {
+  const home = cliHome();
+  const r = await cli(["login", "acme-prod"], home, {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }],
+      ["kubectl config view", { stdout: KUBECTL_MERGED }]], ["aws", "kubectl"]),
+  });
+  assert.equal(r.code, 0, r.err);
+  const file = path.join(home, "kubeconfigs", "merged", "acme.yaml");
+  const text = fs.readFileSync(file, "utf8");
+  assert.match(text, /^# Wayfinder: kubeconfig for acme, merged /);
+  assert.match(text, /it holds no tokens/i);
+  assert.match(text, /Works only while the tunnel is open for: eks-dev/);
+  assert.match(text, /clusters:\n- cluster:/);
+  assert.doesNotMatch(text, /^\s*(token|password|client-key-data):/m);
+  assert.equal(fs.statSync(file).mode & 0o077, 0);
+  // Both cluster files went to kubectl, and each one is the file `kube` writes.
+  const merge = r.runner.calls.find((c) => c.line.startsWith("kubectl config view"));
+  assert.deepEqual(merge.env.KUBECONFIG.split(path.delimiter), [
+    path.join(home, "kubeconfigs", "acme--acme-prod-eks-main.yaml"),
+    path.join(home, "kubeconfigs", "acme--acme-dev-eks-dev.yaml"),
+  ]);
+  assert.match(r.out, /Merged kubeconfig for acme updated \(2 clusters\):/);
+  const tunnelCfg = JSON.parse(fs.readFileSync(path.join(home, "kubeconfigs", "acme--acme-dev-eks-dev.yaml"), "utf8"));
+  assert.equal(tunnelCfg.clusters[0].cluster.server, "https://localhost:16443");
+  assert.equal(tunnelCfg.clusters[0].cluster["tls-server-name"], "ABC123.gr7.ap-south-1.eks.amazonaws.com");
+});
+
+test("a sign-in with no kubectl writes no merged file and says why", async () => {
+  const home = cliHome();
+  const r = await cli(["login", "acme-prod"], home, {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }]], ["aws"]),
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /Merged kubeconfig not written: kubectl is needed/);
+  assert.equal(fs.existsSync(path.join(home, "kubeconfigs", "merged", "acme.yaml")), false);
+});
+
+test("a failed merge keeps the sign-in successful and leaves any old merged file alone", async () => {
+  const home = cliHome();
+  const old = path.join(home, "kubeconfigs", "merged", "acme.yaml");
+  fs.mkdirSync(path.dirname(old), { recursive: true });
+  fs.writeFileSync(old, "old\n");
+  const r = await cli(["login", "acme-prod"], home, {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }],
+      ["kubectl config view", { code: 1, stderr: "error loading config" }]], ["aws", "kubectl"]),
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /Merged kubeconfig not written: error loading config/);
+  assert.equal(fs.readFileSync(old, "utf8"), "old\n");
+});
+
+test("a cluster that cannot be described is left out of the merge and reported", async () => {
+  const home = cliHome();
+  const r = await cli(["login", "acme-prod"], home, {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { code: 255, stderr: "AccessDenied" }]], ["aws", "kubectl"]),
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /Merged kubeconfig: left out eks-main \(could not describe cluster/);
+  assert.equal(fs.existsSync(path.join(home, "kubeconfigs", "merged", "acme.yaml")), false);
+});

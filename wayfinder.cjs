@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.43.1";
+const VERSION = "0.44.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -1968,6 +1968,7 @@ async function login(deps, io, client, account, opts = {}) {
   }
   io.out(`Signed in to ${account.name} as ${who.arn}\n`);
   if (signinOf(client, account) === AUTH_SSO && ssoAccounts(client).length > 1) io.out(`The same SSO sign-in works for ${ssoAccounts(client).filter((a) => a !== account).map((a) => a.name).join(", ")}.\n`);
+  await refreshMergedKubeconfig(deps, io, client, signinOf(client, account) === AUTH_SSO ? ssoAccounts(client) : [account]);
   return 0;
 }
 
@@ -2093,6 +2094,101 @@ function writeKubeconfig(home, client, account, res, config) {
   fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
   fs.renameSync(tmp, file);
   return file;
+}
+
+// ---------------------------------------------------------------------------
+// The merged kubeconfig for a client
+//
+// After a sign-in, Wayfinder rebuilds <home>/kubeconfigs/merged/<client>.yaml:
+// one kubeconfig with every cluster of the accounts just signed in, so a tool
+// such as k-vista can read one fixed path with no manual merge. Each cluster
+// is written to its own file first, exactly as `kube` writes it, and kubectl
+// merges those files (kubectl must be installed). The file holds no tokens.
+// Clusters behind a tunnel point at localhost and work only while that tunnel
+// is open; `kube` opens it on the same port when that port is free.
+
+const KUBE_TUNNEL_PORT = 16443; // the port `kube` tries first for a tunnel (6443 + 10000)
+
+function kubeTunnelPort(res) {
+  return res.local_port || KUBE_TUNNEL_PORT;
+}
+
+function mergedKubeconfigPath(home, client) {
+  const dir = path.join(home, "kubeconfigs", "merged");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return path.join(dir, `${String(client.client).replace(/[^A-Za-z0-9._-]/g, "_")}.yaml`);
+}
+
+// One cluster's own kubeconfig file, written the same way `kube` writes it.
+// Returns { file, tunnel } and throws with the reason when it cannot.
+async function clusterKubeconfigForMerge(deps, io, client, account, res) {
+  if (res.type !== "eks") {
+    const got = await cloudKubeconfig(deps, io, client, account, res);
+    if (got.error) throw new Error(got.error);
+    if (!got.vm) return { file: got.file, tunnel: false };
+    const t = tunnelKubeconfig(fs.readFileSync(got.file, "utf8"), kubeTunnelPort(res));
+    fs.writeFileSync(got.file, t.text, { mode: 0o600 });
+    return { file: got.file, tunnel: true };
+  }
+  const env = awsEnv(writeAwsConfig(deps.home, client), account);
+  const cluster = await describeCluster(deps, env, res);
+  const forward = modeOf(res) === MODE_SSM_FORWARD;
+  let server = `https://${cluster.endpoint}`;
+  if (forward) {
+    cluster.tlsServerName = cluster.endpoint;
+    server = `https://localhost:${kubeTunnelPort(res)}`;
+  }
+  const file = writeKubeconfig(deps.home, client, account, res, kubeconfigFor(deps.home, client, account, res, cluster, server));
+  return { file, tunnel: forward };
+}
+
+// Called after a successful sign-in in `accounts`. Never fails the sign-in:
+// anything that goes wrong is reported as a note.
+async function refreshMergedKubeconfig(deps, io, client, accounts) {
+  try {
+    const names = new Set(accounts.map((a) => a.name));
+    const resources = client.resources.filter((r) => ACTION_BY_TYPE[r.type] === "kube" && names.has(r.account));
+    if (!resources.length) return;
+    const files = [];
+    const tunnels = [];
+    const skipped = [];
+    for (const res of resources) {
+      const account = accounts.find((a) => a.name === res.account);
+      try {
+        const got = await clusterKubeconfigForMerge(deps, io, client, account, res);
+        files.push(got.file);
+        if (got.tunnel) tunnels.push(res.name);
+      } catch (e) {
+        skipped.push(`${res.name} (${e.message})`);
+      }
+    }
+    if (skipped.length) io.err(`Merged kubeconfig: left out ${skipped.join("; ")}\n`);
+    if (!files.length) return;
+    if (!deps.runner.lookPath("kubectl")) {
+      io.err("Merged kubeconfig not written: kubectl is needed to merge the cluster files. Install it, then sign in again.\n");
+      return;
+    }
+    const merged = await deps.runner.run({ KUBECONFIG: files.join(path.delimiter) }, "kubectl",
+      ["config", "view", "--raw", "--flatten", "--merge", "-o", "yaml"], { timeoutMs: 60000 });
+    if (merged.code !== 0 || !/^clusters:/m.test(merged.stdout)) {
+      io.err(`Merged kubeconfig not written: ${firstLine(merged.stderr) || "kubectl returned no clusters"}\n`);
+      return;
+    }
+    const file = mergedKubeconfigPath(deps.home, client);
+    const head = [
+      `# Wayfinder: kubeconfig for ${client.client}, merged ${new Date((deps.now || Date.now)()).toISOString()}.`,
+      "# Point k-vista or kubectl at this file. It holds no tokens: each sign-in runs through the cloud's own tool.",
+      ...(tunnels.length ? [`# Works only while the tunnel is open for: ${tunnels.join(", ")}. Open one with: node wayfinder.cjs kube <account> <resource>`] : []),
+      "",
+    ].join("\n");
+    const tmp = file + ".tmp";
+    fs.writeFileSync(tmp, head + merged.stdout, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    io.out(`Merged kubeconfig for ${client.client} updated (${files.length} cluster${files.length === 1 ? "" : "s"}):\n  ${file}\n`);
+    if (tunnels.length) io.out(`Clusters behind a tunnel (${tunnels.join(", ")}) work only while their tunnel is open.\n`);
+  } catch (e) {
+    io.err(`Merged kubeconfig not updated: ${e.message}\n`);
+  }
 }
 
 async function describeCluster(deps, env, res) {
@@ -2385,6 +2481,7 @@ async function loginCloud(deps, io, client, account, opts = {}) {
     return 1;
   }
   io.out(`Signed in to ${account.name} as ${who.arn}\n`);
+  await refreshMergedKubeconfig(deps, io, client, [account]);
   return 0;
 }
 
@@ -2503,13 +2600,16 @@ function kubeFile(home, client, account, res) {
   return kubeconfigPath(home, client, account, res, "yaml");
 }
 
-async function kubeCloud(deps, io, opts, client, account, res) {
-  if (!await confirmAndAudit(deps, io, opts, client, account, res, "kube")) return 1;
-  if (!await ensureSignedIn(deps, io, client, account)) return 1;
+// Asks the cloud's own CLI for an AKS or GKE cluster's kubeconfig, written to
+// <home>/kubeconfigs/<client>--<account>-<resource>.yaml. Entries sign in
+// through kubelogin or the GKE plugin, so no token is written. Returns
+// { file, env, vm } (vm: the AKS jump VM when the cluster is behind Bastion),
+// or { error } when the cloud CLI refused.
+async function cloudKubeconfig(deps, io, client, account, res) {
   const env = cloudEnv(deps, client, account);
   const file = kubeFile(deps.home, client, account, res);
-  let out;
   const vm = res.type === "aks" ? jumpVmOf(client, account, res) : null;
+  let out;
   if (res.type === "aks") {
     out = await deps.runner.run(env, "az", ["aks", "get-credentials", "--resource-group", res.resource_group, "--name", res.cluster,
       ...azSub(account), "--file", file, "--overwrite-existing", "--output", "none"], { timeoutMs: 120000 });
@@ -2522,11 +2622,20 @@ async function kubeCloud(deps, io, opts, client, account, res) {
     out = await deps.runner.run({ ...env, KUBECONFIG: file, USE_GKE_GCLOUD_AUTH_PLUGIN: "True" }, "gcloud", ["container", "clusters", "get-credentials", res.cluster,
       "--location", res.location, "--project", account.project, "--internal-ip"], { timeoutMs: 120000 });
   }
-  if (out.code !== 0) {
-    io.err(`Could not get credentials for ${res.cluster}: ${firstLine(out.stderr)}\nRun: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
+  if (out.code !== 0) return { error: `Could not get credentials for ${res.cluster}: ${firstLine(out.stderr)}` };
+  try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
+  return { file, env, vm };
+}
+
+async function kubeCloud(deps, io, opts, client, account, res) {
+  if (!await confirmAndAudit(deps, io, opts, client, account, res, "kube")) return 1;
+  if (!await ensureSignedIn(deps, io, client, account)) return 1;
+  const got = await cloudKubeconfig(deps, io, client, account, res);
+  if (got.error) {
+    io.err(`${got.error}\nRun: node wayfinder.cjs doctor ${account.name} ${res.name}\n`);
     return 1;
   }
-  try { fs.chmodSync(file, 0o600); } catch { /* best effort */ }
+  const { file, env, vm } = got;
   let tunnel = null;
   if (vm) {
     let t;
