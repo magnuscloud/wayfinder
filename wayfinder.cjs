@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.46.0";
+const VERSION = "0.47.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -2218,9 +2218,15 @@ async function clusterKubeconfigForMerge(deps, io, client, account, res) {
   return { file, tunnel: forward };
 }
 
-// Called after a successful sign-in in `accounts`. Never fails the sign-in:
-// anything that goes wrong is reported as a note.
+// Called after a successful sign-in in `accounts`. Rebuilds the client's own
+// merged file, then the all-clients file. Never fails the sign-in: anything
+// that goes wrong is reported as a note.
 async function refreshMergedKubeconfig(deps, io, client, accounts) {
+  await refreshClientKubeconfig(deps, io, client, accounts);
+  await refreshAllKubeconfig(deps, io);
+}
+
+async function refreshClientKubeconfig(deps, io, client, accounts) {
   try {
     const names = new Set(accounts.map((a) => a.name));
     const resources = client.resources.filter((r) => ACTION_BY_TYPE[r.type] === "kube" && names.has(r.account));
@@ -2264,6 +2270,89 @@ async function refreshMergedKubeconfig(deps, io, client, accounts) {
     if (tunnels.length) io.out(`Clusters behind a tunnel (${tunnels.join(", ")}) work only while their tunnel is open.\n`);
   } catch (e) {
     io.err(`Merged kubeconfig not updated: ${e.message}\n`);
+  }
+}
+
+// The all-clients kubeconfig: <home>/kubeconfigs/merged/all.yaml holds every
+// cluster of every client. It is built from every per-cluster file in
+// <home>/kubeconfigs/, not only the accounts just signed in, so clients signed
+// in earlier stay in it. Each name gets its client prefixed (<client>--<name>),
+// so two clients with a cluster called "prod" do not collide. kubectl reads
+// each per-cluster file to JSON, the names are prefixed, and kubectl writes
+// the YAML. The per-client files are not changed.
+async function refreshAllKubeconfig(deps, io) {
+  try {
+    const dir = path.join(deps.home, "kubeconfigs");
+    let files;
+    try {
+      files = fs.readdirSync(dir).filter((f) => f.endsWith(".yaml") && f.includes("--")).sort();
+    } catch {
+      return; // no kubeconfigs yet
+    }
+    if (!files.length) return;
+    // The per-client step already says why when kubectl is missing.
+    if (!deps.runner.lookPath("kubectl")) return;
+    const clusters = [];
+    const users = [];
+    const contexts = [];
+    const tunnels = [];
+    const clients = new Set();
+    const skipped = [];
+    for (const f of files) {
+      // <client>--<account>-<resource>.yaml; the client is everything before the first "--".
+      const client = f.slice(0, f.indexOf("--"));
+      const pre = (n) => (n ? `${client}--${n}` : n);
+      let cfg;
+      try {
+        const one = await deps.runner.run({ KUBECONFIG: path.join(dir, f) }, "kubectl",
+          ["config", "view", "--raw", "--flatten", "-o", "json"], { timeoutMs: 60000 });
+        if (one.code !== 0) throw new Error(firstLine(one.stderr) || "kubectl could not read it");
+        cfg = JSON.parse(one.stdout);
+      } catch (e) {
+        skipped.push(`${f} (${e.message})`);
+        continue;
+      }
+      clients.add(client);
+      for (const c of cfg.clusters || []) {
+        clusters.push({ name: pre(c.name), cluster: c.cluster });
+        if (/^https:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test((c.cluster && c.cluster.server) || "")) tunnels.push(pre(c.name));
+      }
+      for (const u of cfg.users || []) users.push({ name: pre(u.name), user: u.user });
+      for (const x of cfg.contexts || []) {
+        const ctx = x.context || {};
+        contexts.push({ name: pre(x.name), context: { ...ctx, cluster: pre(ctx.cluster), user: pre(ctx.user) } });
+      }
+    }
+    if (skipped.length) io.err(`All-clients kubeconfig: left out ${skipped.join("; ")}\n`);
+    if (!clusters.length) return;
+    const mergedDir = path.join(dir, "merged");
+    fs.mkdirSync(mergedDir, { recursive: true, mode: 0o700 });
+    const staging = path.join(mergedDir, `.all-${process.pid}.json`);
+    let merged;
+    try {
+      fs.writeFileSync(staging, JSON.stringify({ apiVersion: "v1", kind: "Config", clusters, users, contexts }) + "\n", { mode: 0o600 });
+      merged = await deps.runner.run({ KUBECONFIG: staging }, "kubectl",
+        ["config", "view", "--raw", "--flatten", "-o", "yaml"], { timeoutMs: 60000 });
+    } finally {
+      try { fs.rmSync(staging, { force: true }); } catch { /* left for the next run to replace */ }
+    }
+    if (merged.code !== 0 || !/^clusters:/m.test(merged.stdout)) {
+      io.err(`All-clients kubeconfig not written: ${firstLine(merged.stderr) || "kubectl returned no clusters"}\n`);
+      return;
+    }
+    const file = path.join(mergedDir, "all.yaml");
+    const head = [
+      `# Wayfinder: kubeconfig for all clients (${[...clients].join(", ")}), merged ${new Date((deps.now || Date.now)()).toISOString()}.`,
+      "# Every name is prefixed with its client: <client>--<name>. Point k-vista or kubectl at this file. It holds no tokens.",
+      ...(tunnels.length ? [`# Works only while the tunnel is open for: ${tunnels.join(", ")}. Open one with: node wayfinder.cjs kube <account> <resource>`] : []),
+      "",
+    ].join("\n");
+    const tmp = file + ".tmp";
+    fs.writeFileSync(tmp, head + merged.stdout, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    io.out(`All-clients kubeconfig updated (${clusters.length} cluster${clusters.length === 1 ? "" : "s"}, ${clients.size} client${clients.size === 1 ? "" : "s"}):\n  ${file}\n`);
+  } catch (e) {
+    io.err(`All-clients kubeconfig not updated: ${e.message}\n`);
   }
 }
 

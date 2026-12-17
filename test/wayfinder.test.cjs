@@ -3222,6 +3222,96 @@ test("a cluster that cannot be described is left out of the merge and reported",
   assert.equal(fs.existsSync(path.join(home, "kubeconfigs", "merged", "acme.yaml")), false);
 });
 
+// A fake kubectl for the all-clients file: reading one file to JSON returns
+// that file's own text; the final merge records the staged JSON it was given.
+function allClientsRunner(staged) {
+  const r = fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }],
+    ["kubectl config view", { stdout: KUBECTL_MERGED }]], ["aws", "kubectl"]);
+  const base = r.run;
+  r.run = async function (env, name, args) {
+    const line = args.join(" ");
+    if (name === "kubectl" && line === "config view --raw --flatten -o json") {
+      if (path.basename(env.KUBECONFIG).startsWith("globex--broken")) return { code: 1, stdout: "", stderr: "error: bad file" };
+      return { code: 0, stdout: fs.readFileSync(env.KUBECONFIG, "utf8"), stderr: "" };
+    }
+    if (name === "kubectl" && line === "config view --raw --flatten -o yaml") {
+      staged.push(JSON.parse(fs.readFileSync(env.KUBECONFIG, "utf8")));
+      return { code: 0, stdout: KUBECTL_MERGED, stderr: "" };
+    }
+    return base.call(this, env, name, args);
+  };
+  return r;
+}
+
+// One cluster's per-cluster kubeconfig file, as `kube` writes it.
+function clusterFile(home, file, name, server) {
+  const cfg = {
+    apiVersion: "v1", kind: "Config", "current-context": name,
+    clusters: [{ name, cluster: { server, "certificate-authority-data": "Q0E=" } }],
+    contexts: [{ name, context: { cluster: name, user: name } }],
+    users: [{ name, user: { exec: { apiVersion: "client.authentication.k8s.io/v1beta1", command: "aws", args: ["eks", "get-token"] } } }],
+  };
+  fs.mkdirSync(path.join(home, "kubeconfigs"), { recursive: true });
+  fs.writeFileSync(path.join(home, "kubeconfigs", file + ".yaml"), JSON.stringify(cfg, null, 2) + "\n");
+}
+
+test("all-clients kubeconfig: every client's clusters, names prefixed, from every per-cluster file", async () => {
+  const home = cliHome();
+  // globex was signed in earlier and is not part of this sign-in.
+  clusterFile(home, "globex--globex-prod-eks-prod", "globex-prod-eks-prod", "https://GLOBEX.eks.example.com");
+  const staged = [];
+  const r = await cli(["login", "acme-prod"], home, { runner: allClientsRunner(staged) });
+  assert.equal(r.code, 0, r.err);
+  const file = path.join(home, "kubeconfigs", "merged", "all.yaml");
+  assert.equal(fs.existsSync(file), true);
+  assert.match(r.out, /All-clients kubeconfig updated \(3 clusters, 2 clients\):/);
+  const text = fs.readFileSync(file, "utf8");
+  assert.match(text, /^# Wayfinder: kubeconfig for all clients \(acme, globex\), merged /);
+  assert.match(text, /Every name is prefixed with its client/);
+  assert.doesNotMatch(text, /^\s*(token|password|client-key-data):/m);
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o077, 0);
+  // The file given to kubectl holds every cluster, user and context, each prefixed.
+  const cfg = staged[0];
+  const clusterNames = cfg.clusters.map((c) => c.name).sort();
+  assert.deepEqual(clusterNames, ["acme--acme-dev-eks-dev", "acme--acme-prod-eks-main", "globex--globex-prod-eks-prod"]);
+  assert.deepEqual(cfg.users.map((u) => u.name).sort(), ["acme--acme-dev-eks-dev", "acme--acme-prod-eks-main", "globex--globex-prod-eks-prod"]);
+  for (const x of cfg.contexts) {
+    assert.equal(x.context.cluster, x.name);
+    assert.equal(x.context.user, x.name);
+    assert.ok(x.name.includes("--"));
+  }
+  // The per-client file is still built from the signed-in accounts only.
+  const merge = r.runner.calls.find((c) => c.line.startsWith("kubectl config view --raw --flatten --merge"));
+  assert.ok(merge);
+  // The tunnel cluster is named in the header.
+  assert.match(text, /Works only while the tunnel is open for: acme--acme-dev-eks-dev/);
+  // The staging file is removed.
+  assert.deepEqual(fs.readdirSync(path.join(home, "kubeconfigs", "merged")).filter((f) => f.startsWith(".all-")), []);
+});
+
+test("all-clients kubeconfig: a per-cluster file kubectl cannot read is left out and reported", async () => {
+  const home = cliHome();
+  clusterFile(home, "globex--globex-prod-eks-prod", "globex-prod-eks-prod", "https://GLOBEX.eks.example.com");
+  fs.writeFileSync(path.join(home, "kubeconfigs", "globex--broken.yaml"), "not a kubeconfig\n");
+  const staged = [];
+  const r = await cli(["login", "acme-prod"], home, { runner: allClientsRunner(staged) });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /All-clients kubeconfig: left out globex--broken\.yaml \(error: bad file\)/);
+  assert.match(r.out, /All-clients kubeconfig updated \(3 clusters, 2 clients\):/);
+  assert.doesNotMatch(staged[0].clusters.map((c) => c.name).join(" "), /broken/);
+});
+
+test("all-clients kubeconfig: no kubectl means no all.yaml and no extra note", async () => {
+  const home = cliHome();
+  clusterFile(home, "globex--globex-prod-eks-prod", "globex-prod-eks-prod", "https://GLOBEX.eks.example.com");
+  const r = await cli(["login", "acme-prod"], home, {
+    runner: fakeRunner([["aws sts", { stdout: CALLER_PROD }], ["aws eks describe-cluster", { stdout: EKS_FULL }]], ["aws"]),
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(fs.existsSync(path.join(home, "kubeconfigs", "merged", "all.yaml")), false);
+  assert.doesNotMatch(r.err, /All-clients/);
+});
+
 // ---------- sign out ----------
 
 const sha1 = (s) => require("node:crypto").createHash("sha1").update(s).digest("hex");

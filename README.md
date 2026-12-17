@@ -400,6 +400,20 @@ your WSL version and settings), so in WSL the window is the reliable choice.
   `localhost` and work only while their tunnel is open: start it with
   `kube <account> <resource>`. The tunnel uses port 16443 unless the resource
   sets `local_port`.
+- **All-clients kubeconfig** (0.47): the same sign-ins also rebuild
+  `<home>/kubeconfigs/merged/all.yaml`, one kubeconfig with every cluster of
+  every client (for example `C:\Users\<you>\.wayfinder\kubeconfigs\merged\all.yaml`,
+  or `~/.wayfinder/kubeconfigs/merged/all.yaml` in WSL). It is built from every
+  per-cluster file in `<home>/kubeconfigs/`, not only the accounts you just
+  signed in to, so clients you signed in to earlier stay in it. Every cluster,
+  user and context name is prefixed with its client (`<client>--<name>`), so two
+  clients with a cluster called `prod` do not collide, for example
+  `acme--acme-prod-eks-main` and `globex--globex-prod-eks-prod`. The per-client
+  files are unchanged. The file holds no tokens, and tunnel clusters work only
+  while their tunnel is open, as above. Like the per-client file, it needs
+  `kubectl`. A per-cluster file that `kubectl` cannot read is left out and
+  reported. Files for a cluster you removed from a client stay until you delete
+  them yourself.
 - **Production accounts** (`env: prod`, on any cloud) ask for a reason or
   ticket before `ssh`, `db` and `kube` (or pass `--reason "INC-123"`).
   There is no flag that skips it. Every connection is written to
