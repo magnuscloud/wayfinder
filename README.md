@@ -102,8 +102,9 @@ Plain `node wayfinder.cjs ui` runs only while its window is open (Ctrl+C
 stops it). `node wayfinder.cjs ui --background` starts it with no window, so
 it keeps running after you close the terminal; running it again just opens
 the running one in your browser. **Quit** at the top right of the UI, or
-`node wayfinder.cjs stop`, stops it. **Update** next to it gets the latest
-version from main and restarts Wayfinder (see [Updating](#updating)).
+`node wayfinder.cjs stop`, stops it. **Update** next to it installs a newer
+Wayfinder and restarts it: signed releases on the Stable channel, or the
+latest commits on main on Beta (see [Updating](#updating)).
 
 Private, keyless access to client cloud resources.
 
@@ -560,14 +561,33 @@ not changed. Each sign out is written to `audit.log`.
 
 ### Updating
 
-**Update**, next to Quit, installs the newest **signed release**: a tag
+Update has two channels. Pick one with **Channel** in the Update dialog, or
+`node wayfinder.cjs settings update-channel stable|beta`:
+
+- **Stable** (the default) installs only **signed releases**, as described
+  below.
+- **Beta** installs the **latest commits on main** as soon as they are
+  pushed, signed or not, so you can try changes before they are released.
+  The Update button shows a **Beta** tag, and the dialog lists the new
+  commits and the version on main. Beta has no signature check: it trusts
+  whoever can push to main, so keep it to your own laptop and test
+  machines.
+
+Switching from Beta back to Stable never goes backwards: a copy that is
+already past the latest release stays as it is until a newer signed release
+comes out. The environment variable `WAYFINDER_UPDATE_CHANNEL=stable` (or
+`beta`) sets the channel on a laptop, and the setting and the dialog can't
+change it; any other value there means Stable.
+
+On **Stable**, **Update**, next to Quit, installs the newest **signed release**: a tag
 `vX.Y.Z` on the `main` branch, signed with an SSH ed25519 key listed in
 [`release-signers`](release-signers). Commits on main that no signed release
 covers are never installed. Wayfinder checks a few seconds after it starts
 and every 6 hours (`git fetch` of main and the release tags, which changes
 none of your files), and the button turns green when a new release is out.
-Pressing it checks again and lists the new commits; **Update now** checks
-the tag's signature against the keys in your installed copy's
+Pressing it checks again and lists the new commits; **Update now** installs
+only what the dialog showed (if main moved meanwhile, it asks you to look
+again), and on Stable it checks the tag's signature against the keys in your installed copy's
 `release-signers` (so a change pushed to GitHub can't add its own key),
 runs a fast-forward only `git merge` to the release, checks that the new
 version starts, and restarts Wayfinder with it (in the background). Open
@@ -578,7 +598,8 @@ version you had.
 **Turning Update off** (for example on a client's laptops, where someone
 else installs new versions): `node wayfinder.cjs settings updates off`, or
 set the environment variable `WAYFINDER_UPDATES=off`, which the settings
-can't override. Wayfinder then makes no update checks at all.
+can't override. Wayfinder then makes no update checks at all, on either
+channel.
 
 **Publishing a signed release** (maintainers): add the public half of an
 ed25519 SSH key to `release-signers` as `name ssh-ed25519 AAAA...` and push
@@ -595,11 +616,11 @@ git push origin main v0.46.0
 A laptop learns a new key only through a release it already trusts, or a
 first `git pull --ff-only` by hand.
 
-Update never overwrites anything. It leaves the copy alone, and says why,
-when:
+Update never overwrites anything. On either channel it leaves the copy
+alone, and says why, when:
 
-- the newest release isn't signed by a key in `release-signers`, or the
-  copy has no key there yet;
+- (Stable only) the newest release isn't signed by a key in
+  `release-signers`, or the copy has no key there yet;
 
 - the copy is on a branch other than `main`;
 - you changed files Wayfinder tracks (commit them, or `git stash`);
@@ -723,7 +744,8 @@ UI under **Settings**, **Terminal**, or from the CLI:
 | `terminal` | The window the UI's Connect and Sign in buttons open | `auto` (Windows Terminal if installed, else default console window), `windows-terminal`, `console` | `auto` (Terminal), `iterm` | `auto` (Windows Terminal when in WSL), `windows-terminal` (WSL only), `gnome-terminal`, `konsole`, `xterm` |
 | `shell` | The shell `kube` opens with `KUBECONFIG` set | `auto` (PowerShell 7, else Windows PowerShell), `pwsh`, `powershell`, `cmd`, `git-bash`, `wsl` | `auto` (your login shell), `zsh`, `bash` | `auto`, `bash`, `zsh` |
 | `wsl_distro` | Windows only: the WSL distribution the `wsl` shell opens | empty = your default distribution, or a name from `wsl -l` | | |
-| `updates` | Whether the UI checks for and offers signed releases (`WAYFINDER_UPDATES=off` also turns it off) | `on`, `off` | `on`, `off` | `on`, `off` |
+| `updates` | Whether the UI checks for and offers updates (`WAYFINDER_UPDATES=off` also turns it off) | `on`, `off` | `on`, `off` | `on`, `off` |
+| `update_channel` | What Update installs: signed releases, or the latest commits on main (`WAYFINDER_UPDATE_CHANNEL` overrides it) | `stable`, `beta` | `stable`, `beta` | `stable`, `beta` |
 
 ```powershell
 node wayfinder.cjs settings                         # show the choices; (not found) marks missing programs
@@ -732,6 +754,7 @@ node wayfinder.cjs settings shell git-bash
 node wayfinder.cjs settings shell wsl
 node wayfinder.cjs settings wsl-distro Ubuntu-22.04   # or: default
 node wayfinder.cjs settings updates off               # no update checks on this laptop
+node wayfinder.cjs settings update-channel beta       # updates from the latest commits on main
 node wayfinder.cjs kube acme-prod eks-main --shell cmd   # just this once
 ```
 

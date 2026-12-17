@@ -102,11 +102,16 @@ sits in, which by default only the engineer and administrators can read):
 
 **Updates.** A copy installed with `git clone` checks its Git repository
 (usually GitHub) a few seconds after the UI starts and every 6 hours, with
-`git fetch`. It installs only a release tag signed with an SSH key listed in
-`release-signers` in the copy already installed, never the latest
-unreleased commits, and only when the engineer presses Update. Set
-`WAYFINDER_UPDATES=off` (or `settings updates off`) and it makes no checks
-at all; a copy from the release zip never checks.
+`git fetch`. On the Stable channel (the default) it installs only a
+release tag signed with an SSH key listed in `release-signers` in the copy
+already installed, never the latest unreleased commits, and only when the
+engineer presses Update. The Beta channel (`settings update-channel beta`)
+installs the latest commits on main with no signature check, so it trusts
+anyone who can push to main; it is meant for the maintainers' own test
+laptops. Set `WAYFINDER_UPDATE_CHANNEL=stable` to keep a laptop on signed
+releases whatever its settings say. Set `WAYFINDER_UPDATES=off` (or
+`settings updates off`) and it makes no checks at all on either channel; a
+copy from the release zip never checks.
 
 **Verifying the file.** Each release publishes `SHA256SUMS.txt`.
 `node wayfinder.cjs version` prints the running file's SHA-256 so it can be

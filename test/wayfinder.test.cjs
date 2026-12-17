@@ -1444,8 +1444,8 @@ test("planTerminal: default console, Windows Terminal, iTerm2 and Linux terminal
 test("settings: saved per laptop, only known choices accepted", async () => {
   const home = cliHome();
   const ENVS = [{ name: "dev" }, { name: "test" }, { name: "uat" }, { name: "staging" }, { name: "prod", prod: true }];
-  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true, updates: "on" });
-  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true, updates: "on" });
+  assert.deepEqual(w.loadSettings(home), { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true, updates: "on", update_channel: "stable" });
+  assert.deepEqual(w.saveSettings(home, { shell: "git-bash", terminal: "windows-terminal" }, "win32"), { terminal: "windows-terminal", shell: "git-bash", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: ENVS, groups: null, doctor_on_start: true, updates: "on", update_channel: "stable" });
   assert.equal(w.saveSettings(home, { kube_prompt: "full" }).kube_prompt, "full");
   assert.throws(() => w.saveSettings(home, { kube_prompt: "fancy" }), /kube_prompt must be one of: short, full, off/);
   w.saveSettings(home, { kube_prompt: "short" });
@@ -2836,11 +2836,18 @@ test("update: reports why a copy can't update (no git, zip copy, branch, offline
 
 test("update: up to date, signed release, no key, bad signature, local changes and own commits", async () => {
   const key = sshKeyPair();
-  let u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, [`git merge-base --is-ancestor ${C_NEW} HEAD`, { code: 0 }], ...releaseOut(key)]), file: signedCopy(key), version: "0.44.0" });
+  let u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, [`git merge-base --is-ancestor ${C_NEW} HEAD`, { code: 0 }], ["git rev-parse HEAD", { stdout: C_NEW + "\n" }], ...releaseOut(key)]), file: signedCopy(key), version: "0.44.0" });
   let s = await u.check();
   assert.equal(s.kind, "current");
+  assert.equal(s.channel, "stable");
   assert.match(s.message, /latest release, v0\.44\.0/);
   assert.equal(s.available, false);
+  // Past the release (Beta commits): still current on Stable, and says so.
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, [`git merge-base --is-ancestor ${C_NEW} HEAD`, { code: 0 }], ["git rev-parse HEAD", { stdout: "e".repeat(40) + "\n" }], ...releaseOut(key)]), file: signedCopy(key), version: "0.45.0" });
+  s = await u.check();
+  assert.equal(s.kind, "current");
+  assert.equal(s.can, false);
+  assert.match(s.message, /newer than the latest release, v0\.44\.0.*next signed release/);
   const runner = gitRunner([...GIT_ON_MAIN, ...releaseOut(key), ["git status", { stdout: "" }]]);
   u = w.makeUpdater({ runner, file: signedCopy(key), version: "1.0.0" });
   s = await u.check();
@@ -2890,7 +2897,7 @@ test("update: apply fast-forwards to the signed release, and goes back if it doe
   let runner = gitRunner([...GIT_ON_MAIN, ...releaseOut(key), ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}]]);
   let u = w.makeUpdater({ runner, file, version: "1.0.0", verify: async () => ({ ok: true, version: "0.44.0" }) });
   let r = await u.apply();
-  assert.deepEqual(r, { ok: true, from: "1.0.0", to: "0.44.0", commits: 2 });
+  assert.deepEqual(r, { ok: true, from: "1.0.0", to: "0.44.0", commits: 2, channel: "stable" });
   // To the release's commit, not the tip of main.
   assert.ok(runner.calls.some((c) => c.line === `git merge --ff-only --quiet ${C_NEW}`));
   assert.equal(u.state.kind, "updated");
@@ -2902,6 +2909,109 @@ test("update: apply fast-forwards to the signed release, and goes back if it doe
   assert.equal(r.ok, false);
   assert.match(r.error, /didn't start \(SyntaxError: Unexpected token\), so Wayfinder stayed on 1\.0\.0/);
   assert.ok(runner.calls.some((c) => c.line === "git reset --keep 0ld"));
+});
+
+test("update channel: stable by default, beta from settings, WAYFINDER_UPDATE_CHANNEL wins", async () => {
+  const none = () => undefined;
+  assert.deepEqual(w.updateChannel({}, none), { channel: "stable", locked: false });
+  assert.deepEqual(w.updateChannel({ update_channel: "beta" }, none), { channel: "beta", locked: false });
+  const env = (v) => (k) => (k === "WAYFINDER_UPDATE_CHANNEL" ? v : undefined);
+  assert.deepEqual(w.updateChannel({ update_channel: "beta" }, env("stable")), { channel: "stable", locked: true });
+  assert.deepEqual(w.updateChannel({}, env("Beta")), { channel: "beta", locked: true });
+  // Anything else set there means stable, the safe choice.
+  assert.deepEqual(w.updateChannel({ update_channel: "beta" }, env("nightly")), { channel: "stable", locked: true });
+  const home = cliHome();
+  assert.equal(w.loadSettings(home).update_channel, "stable");
+  assert.throws(() => w.saveSettings(home, { update_channel: "nightly" }), /update_channel must be one of: stable, beta/);
+  let r = await cli(["settings", "update-channel", "beta"], home);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /update-channel set to beta/);
+  assert.match(r.out, /not signed releases/);
+  assert.equal(w.loadSettings(home).update_channel, "beta");
+  assert.equal((await cli(["settings", "update-channel", "nightly"], home)).code, 2);
+  r = await cli(["settings"], home);
+  assert.match(r.out, /^update-channel: beta/m);
+  // A broken value in settings.json reads as stable.
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ update_channel: "nightly" }));
+  assert.equal(w.loadSettings(home).update_channel, "stable");
+  // Off is off on either channel: no git at all.
+  const runner = gitRunner([]);
+  const u = w.makeUpdater({ runner, version: "1.0.0", off: () => true, channel: () => "beta" });
+  const s = await u.check();
+  assert.equal(s.kind, "off");
+  assert.equal(s.channel, "beta");
+  assert.equal(runner.calls.length, 0);
+});
+
+// main's tip (C_NEW) is 3 commits past this copy and has version 0.45.0.
+const betaOut = ({ ahead = 0, here = false } = {}) => [
+  ["git rev-parse --verify --quiet refs/remotes/origin/main^{commit}", { stdout: C_NEW + "\n" }],
+  ["git show", { stdout: 'const VERSION = "0.45.0";\n' }],
+  [`git merge-base --is-ancestor ${C_NEW} HEAD`, { code: here ? 0 : 1 }],
+  ["git rev-list --left-right --count", { stdout: `${ahead}\t3\n` }],
+  ["git log", { stdout: "abc1234\tTry the thing (0.45.0)\ndef5678\tWork in progress\n" }],
+];
+
+test("update: Beta offers the latest commits on main, with no signature needed", async () => {
+  // No release tag and no key in this copy: Beta still updates.
+  let runner = gitRunner([...GIT_ON_MAIN, ...betaOut(), ["git status", { stdout: "" }]]);
+  let u = w.makeUpdater({ runner, file: signedCopy(null), version: "0.44.0", channel: () => "beta" });
+  let s = await u.check();
+  assert.equal(s.kind, "available", s.message);
+  assert.equal(s.channel, "beta");
+  assert.equal(s.can, true);
+  assert.equal(s.target, C_NEW);
+  assert.equal(s.behind, 3);
+  assert.equal(s.latest, "0.45.0");
+  assert.equal(s.tag, "");
+  assert.match(s.message, /3 new commits on main \(version 0\.45\.0\).*not signed releases/);
+  assert.deepEqual(s.commits[0], { hash: "abc1234", subject: "Try the thing (0.45.0)" });
+  // Beta reads no tags and no signatures.
+  assert.ok(!runner.calls.some((c) => /for-each-ref|cat-file/.test(c.line)));
+  // Up to date.
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...betaOut({ here: true })]), file: signedCopy(null), version: "0.45.0", channel: () => "beta" });
+  s = await u.check();
+  assert.equal(s.kind, "current");
+  assert.match(s.message, /latest commit on main \(version 0\.45\.0\)/);
+  // Local changes and own commits are left alone, as on Stable.
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...betaOut(), ["git status", { stdout: " M wayfinder.cjs\n" }]]), file: signedCopy(null), version: "0.44.0", channel: () => "beta" });
+  s = await u.check();
+  assert.equal(s.kind, "dirty");
+  assert.equal(s.can, false);
+  assert.match(s.message, /changed wayfinder\.cjs.*won't overwrite/);
+  assert.equal((await u.apply()).ok, false);
+  u = w.makeUpdater({ runner: gitRunner([...GIT_ON_MAIN, ...betaOut({ ahead: 2 })]), file: signedCopy(null), version: "0.44.0", channel: () => "beta" });
+  s = await u.check();
+  assert.equal(s.kind, "diverged");
+  assert.match(s.message, /2 commits of its own/);
+  // A copy on another branch is left alone on Beta too.
+  u = w.makeUpdater({ runner: gitRunner([["git ls-files", { stdout: "wayfinder.cjs" }], ["git rev-parse --abbrev-ref HEAD", { stdout: "my-work\n" }]]), version: "1.0.0", channel: () => "beta" });
+  assert.equal((await u.check()).kind, "branch");
+  // Apply fast-forwards to the tip that was shown, and only that.
+  runner = gitRunner([...GIT_ON_MAIN, ...betaOut(), ["git status", { stdout: "" }], ["git rev-parse HEAD", { stdout: "0ld\n" }], ["git merge", {}]]);
+  u = w.makeUpdater({ runner, file: signedCopy(null), version: "0.44.0", channel: () => ({ channel: "beta", locked: true }), verify: async () => ({ ok: true, version: "0.45.0" }) });
+  assert.match((await u.apply({ target: "f".repeat(40) })).error, /newer came out on main since you checked, so nothing was installed/);
+  assert.ok(!runner.calls.some((c) => c.line.startsWith("git merge --ff-only")));
+  const r = await u.apply({ target: C_NEW });
+  assert.deepEqual(r, { ok: true, from: "0.44.0", to: "0.45.0", commits: 3, channel: "beta" });
+  assert.ok(runner.calls.some((c) => c.line === `git merge --ff-only --quiet ${C_NEW}`));
+  assert.equal(u.state.channelLocked, true);
+  for (const c of runner.calls) assert.match(c.line, /^git (ls-files|rev-parse|config --get|remote$|fetch|merge-base --is-ancestor|rev-list|log|show|status|merge --ff-only)/);
+});
+
+test("update: the channel can change between checks", async () => {
+  const key = sshKeyPair();
+  let channel = "stable";
+  const runner = gitRunner([...GIT_ON_MAIN, ...betaOut().filter(([p]) => !p.startsWith("git merge-base") && !p.startsWith("git show")), ...releaseOut(key), ["git status", { stdout: "" }]]);
+  const u = w.makeUpdater({ runner, file: signedCopy(key), version: "0.43.0", channel: () => channel });
+  let s = await u.check();
+  assert.equal(s.channel, "stable");
+  assert.equal(s.tag, "v0.44.0");
+  channel = "beta";
+  s = await u.check();
+  assert.equal(s.channel, "beta");
+  assert.equal(s.tag, "");
+  assert.equal(s.target, C_NEW);
 });
 
 // A real git repository (src) with a clone (copy) that Update works on.
@@ -2976,6 +3086,41 @@ test("update: a real git clone updates only to signed release tags", async (t) =
   assert.equal(s.kind, "dirty", s.message);
   assert.equal((await u.apply()).ok, false);
   assert.match(fs.readFileSync(path.join(copy, "wayfinder.cjs"), "utf8"), /\/\/ mine/);
+});
+
+test("update: a real git clone on Beta follows main, and Stable waits for a newer release", async (t) => {
+  const r0 = realGitRepos(t);
+  if (!r0) return;
+  const { root, src, g, commit, runner, copy } = r0;
+  const key = sshKeyPair();
+  fs.writeFileSync(path.join(src, "release-signers"), key.line + "\n");
+  commit("1.0.0", "first");
+  g(root, ["clone", "-q", src, "copy"]);
+  let channel = "beta";
+  const u = w.makeUpdater({ runner, file: path.join(copy, "wayfinder.cjs"), version: "1.0.0", channel: () => channel });
+  // A signed release v1.1.0, then two more commits that no release covers.
+  const c11 = commit("1.1.0");
+  const sha = g(src, ["mktag"], tagText(c11, "v1.1.0", key)).trim();
+  g(src, ["update-ref", "refs/tags/v1.1.0", sha]);
+  commit("1.2.0", "Not released yet (1.2.0)");
+  const tip = commit("1.2.1", "Still working (1.2.1)");
+  let s = await u.check();
+  assert.equal(s.kind, "available", s.message);
+  assert.equal(s.target, tip);
+  assert.equal(s.latest, "1.2.1");
+  assert.equal(s.behind, 3);
+  let r = await u.apply({ target: s.target });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(g(copy, ["rev-parse", "HEAD"]).trim(), tip);
+  assert.equal((await u.check()).kind, "current");
+  // Back on Stable: this copy is past v1.1.0, so nothing goes backwards.
+  channel = "stable";
+  s = await u.check();
+  assert.equal(s.kind, "current", s.message);
+  assert.match(s.message, /newer than the latest release, v1\.1\.0/);
+  assert.equal(g(copy, ["rev-parse", "HEAD"]).trim(), tip);
+  // The copy's own tags are left alone.
+  assert.equal(g(copy, ["tag", "--list"]).trim(), "");
 });
 
 // The same with git's own signing (git tag -s, gpg.format=ssh), where
@@ -3074,7 +3219,7 @@ test("ui: Update shows on ping, applies, then restarts", async () => {
     const s = JSON.parse((await req("POST", "/api/update/check", signedIn)).body);
     assert.equal(s.kind, "available");
     ping = JSON.parse((await req("GET", "/api/ping", signedIn)).body);
-    assert.deepEqual(ping.update, { available: true, can: true, behind: 2, latest: "0.44.0", kind: "available" });
+    assert.deepEqual(ping.update, { available: true, can: true, behind: 2, latest: "0.44.0", kind: "available", channel: "stable" });
     const r = JSON.parse((await req("POST", "/api/update/apply", signedIn)).body);
     assert.equal(r.ok, true);
     assert.equal(r.restarting, true);
@@ -3091,6 +3236,24 @@ test("ui: Update shows on ping, applies, then restarts", async () => {
     await new Promise((ok) => setTimeout(ok, 300));
     assert.equal(calls.restart, 0);
   });
+});
+
+test("ui: the Update dialog's channel is a setting, and ping says which", async () => {
+  await withQuitUI({}, async ({ req, home, signedIn }) => {
+    const updater = w.makeUpdater({ runner: gitRunner([["git ls-files", { code: 128 }]]), version: "test",
+      channel: () => w.updateChannel(w.loadSettings(home), () => undefined) });
+    await updater.check();
+    assert.equal(updater.state.channel, "stable");
+    const r = await req("PUT", "/api/settings", signedIn, { update_channel: "beta" });
+    assert.equal(r.status, 200, r.body);
+    assert.equal(JSON.parse(r.body).settings.update_channel, "beta");
+    assert.equal((await req("PUT", "/api/settings", signedIn, { update_channel: "nightly" })).status, 400);
+    await updater.check();
+    assert.equal(updater.state.channel, "beta");
+  });
+  const page = await new Promise((resolve) => withQuitUI({}, async ({ req, signedIn }) => resolve((await req("GET", "/app.js", signedIn)).body)));
+  assert.match(page, /Update channel/);
+  assert.match(page, /update_channel: v/);
 });
 
 test("ui --background keeps running on its own; a second start opens it; stop ends it", async () => {

@@ -34,7 +34,7 @@ const dns = require("node:dns");
 const crypto = require("node:crypto");
 const childProcess = require("node:child_process");
 
-const VERSION = "0.47.0";
+const VERSION = "0.48.0";
 const DEFAULT_PORT = 9000;
 const IS_WINDOWS = process.platform === "win32";
 
@@ -3616,7 +3616,7 @@ const WT_WINDOWS = ["tabs", "new"];
 // wt_reuse: switch = Connect to something already open in a tab of the
 // Wayfinder window switches to that tab; new-tab = always a new tab.
 const WT_REUSE = ["switch", "new-tab"];
-const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: DEFAULT_ENVIRONMENTS, groups: null, doctor_on_start: true, updates: "on" };
+const DEFAULT_SETTINGS = { terminal: "auto", shell: "auto", wsl_distro: "", kube_prompt: "short", wt_window: "tabs", wt_reuse: "switch", environments: DEFAULT_ENVIRONMENTS, groups: null, doctor_on_start: true, updates: "on", update_channel: "stable" };
 // A WSL distribution name as `wsl.exe -l` shows it; "" is the default one.
 const WSL_DISTRO = /^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -3685,6 +3685,7 @@ function loadSettings(home) {
   if (!WT_WINDOWS.includes(out.wt_window)) out.wt_window = "tabs";
   if (!WT_REUSE.includes(out.wt_reuse)) out.wt_reuse = "switch";
   if (out.updates !== "off") out.updates = "on";
+  if (!UPDATE_CHANNELS.includes(out.update_channel)) out.update_channel = "stable";
   return out;
 }
 
@@ -3709,6 +3710,10 @@ function saveSettings(home, input, platform = process.platform) {
   if (input.updates !== undefined) {
     if (!["on", "off"].includes(input.updates)) throw new Error("updates must be on or off");
     next.updates = input.updates;
+  }
+  if (input.update_channel !== undefined) {
+    if (!UPDATE_CHANNELS.includes(input.update_channel)) throw new Error(`update_channel must be one of: ${UPDATE_CHANNELS.join(", ")}`);
+    next.update_channel = input.update_channel;
   }
   if (input.wt_window !== undefined) {
     if (!WT_WINDOWS.includes(input.wt_window)) throw new Error(`wt_window must be one of: ${WT_WINDOWS.join(", ")}`);
@@ -4398,7 +4403,7 @@ function createUIHandler(opts) {
         if (req.headers["x-wayfinder-tab"] && opts.onTab) opts.onTab();
         const u = updater ? updater.state : null;
         return json(res, 200, { instance: opts.instance || "", version: opts.version || "", background: !!opts.background,
-          update: u ? { available: u.available, can: u.can, behind: u.behind, latest: u.latest, kind: u.kind } : null });
+          update: u ? { available: u.available, can: u.can, behind: u.behind, latest: u.latest, kind: u.kind, channel: u.channel } : null });
       }
       switch (route) {
         case "GET /":
@@ -4463,7 +4468,11 @@ function createUIHandler(opts) {
           return json(res, 200, updateView());
         case "POST /api/update/apply": {
           if (!updater) return json(res, 400, { error: updateView().message });
-          const r = await updater.apply();
+          let body = {};
+          if (String(req.headers["content-type"] || "").startsWith("application/json")) {
+            try { body = await readJSON(req); } catch (e) { return json(res, 400, { error: e.message }); }
+          }
+          const r = await updater.apply({ target: isObj(body) && typeof body.target === "string" ? body.target : "" });
           if (!r.ok) return json(res, 409, { error: r.error, update: updateView() });
           const restarting = !!opts.restart;
           json(res, 200, { ...r, restarting, update: updateView(),
@@ -4875,12 +4884,17 @@ function openBrowser(url) {
 // over 127.0.0.1 with the browser-session key in <home>/state/ui-session.key
 // (only this user can read it).
 //
-// Update: a copy installed with `git clone` updates itself to the newest
-// signed release on main: a tag vX.Y.Z on main, signed with an SSH ed25519
-// key listed in release-signers next to wayfinder.cjs. The copy already
-// installed decides which keys it trusts, so a change pushed to GitHub can't
-// add its own key. Commits on main that no signed tag covers are never
-// installed. Update only fast-forwards and never overwrites anything: a copy
+// Update: a copy installed with `git clone` updates itself from main, on one
+// of two channels (setting update_channel, or WAYFINDER_UPDATE_CHANNEL,
+// which the setting can't override):
+// - stable (the default): the newest signed release on main, a tag vX.Y.Z
+//   signed with an SSH ed25519 key listed in release-signers next to
+//   wayfinder.cjs. The copy already installed decides which keys it trusts,
+//   so a change pushed to GitHub can't add its own key. Commits on main that
+//   no signed tag covers are never installed.
+// - beta: the latest commit on main, signed or not, for people who try
+//   changes before they are released.
+// Update only fast-forwards and never overwrites anything: a copy
 // on another branch, with changed files, or with commits of its own is left
 // alone, and the UI says why. A copy from a release zip has no git history;
 // it is updated by downloading the new release. The setting `updates off`
@@ -4888,6 +4902,7 @@ function openBrowser(url) {
 // ---------------------------------------------------------------------------
 
 const UPDATE_BRANCH = "main";
+const UPDATE_CHANNELS = ["stable", "beta"];
 const UPDATE_CHECK_EVERY_MS = 6 * 3600 * 1000;
 // Release tags are fetched into a namespace of Wayfinder's own, so the
 // copy's own tags are never touched.
@@ -4925,6 +4940,14 @@ const RELEASE_TAG = /^v(\d{1,4})\.(\d{1,4})\.(\d{1,4})$/;
 // false or no (for laptops where someone else manages Wayfinder).
 const updatesOff = (settings, getenv = (k) => process.env[k]) =>
   /^(off|0|false|no)$/i.test(String(getenv("WAYFINDER_UPDATES") || "").trim()) || !!(settings && settings.updates === "off");
+// The update channel: WAYFINDER_UPDATE_CHANNEL when set (locked: the
+// settings can't change it; any value but beta means stable), else the
+// setting update_channel, else stable.
+function updateChannel(settings, getenv = (k) => process.env[k]) {
+  const env = String(getenv("WAYFINDER_UPDATE_CHANNEL") || "").trim().toLowerCase();
+  if (env) return { channel: env === "beta" ? "beta" : "stable", locked: true };
+  return { channel: settings && settings.update_channel === "beta" ? "beta" : "stable", locked: false };
+}
 
 // An SSH wire-format string at off: [value, next offset].
 function sshStr(buf, off) {
@@ -5002,8 +5025,10 @@ function splitSignedTag(text) {
 }
 
 /**
- * Checks for and applies updates: the newest signed release tag on main.
- * opts: { runner, file (this script), verify, version, off: () => bool }
+ * Checks for and applies updates from main: on the stable channel the newest
+ * signed release tag, on beta the latest commit.
+ * opts: { runner, file (this script), verify, version, off: () => bool,
+ *   channel: () => "stable" | "beta" | { channel, locked } }
  * state.kind: unknown, off, no-git, not-git, branch, no-remote, offline,
  * current, no-release, no-key, unsigned, available, dirty, diverged, updated
  * or error. state.can is true when apply() would update.
@@ -5014,17 +5039,60 @@ function makeUpdater(opts) {
   const verify = opts.verify || verifyScript;
   const current = opts.version || VERSION;
   const isOff = opts.off || (() => false);
+  const channelNow = () => {
+    let c = opts.channel ? opts.channel() : "stable";
+    if (typeof c === "string") c = { channel: c, locked: false };
+    return { channel: c && c.channel === "beta" ? "beta" : "stable", locked: !!(c && c.locked) };
+  };
+  let ch = channelNow();
   const st = { kind: "unknown", message: "", checked: "", checking: false, available: false, can: false,
+    channel: ch.channel, channelLocked: ch.locked,
     branch: "", remote: "", ahead: 0, behind: 0, current, latest: "", tag: "", target: "", commits: [] };
   const git = async (args, timeoutMs = 30000) => {
     const r = await opts.runner.run(GIT_ENV, "git", ["-C", dir, ...args], { timeoutMs });
     return { ...r, out: String(r.stdout || "").trim() };
   };
   const set = (patch) => Object.assign(st, { available: false, can: false, branch: "", remote: "", ahead: 0, behind: 0, latest: "", tag: "", target: "", commits: [],
-    ...patch, current, checked: new Date().toISOString() });
+    ...patch, current, channel: ch.channel, channelLocked: ch.locked, checked: new Date().toISOString() });
+  // What a commit brings: the commits from HEAD to it, and its version.
+  const commitsTo = async (target) => {
+    const log = (await git(["log", "--format=%h%x09%s", "-n", "15", `HEAD..${target}`])).out;
+    return log ? log.split(/\r?\n/).map((l) => { const i = l.indexOf("\t"); return { hash: l.slice(0, i), subject: l.slice(i + 1).slice(0, 200) }; }) : [];
+  };
+  const versionAt = async (target, rel) => {
+    const m = /const VERSION = "([^"]{1,40})"/.exec((await git(["show", `${target}:${rel}`])).stdout || "");
+    return m ? m[1] : "";
+  };
+  // Files with local changes. Not trimmed: each line starts with two status
+  // columns, often " M".
+  const changedFiles = async () => String((await git(["status", "--porcelain", "--untracked-files=no"])).stdout || "").split(/\r?\n/)
+    .filter((l) => l.trim()).map((l) => l.slice(3).trim());
+  const dirtyText = (files) => `you have changed ${files.slice(0, 5).join(", ")}${files.length > 5 ? ` and ${files.length - 5} more` : ""} in this folder. Update won't overwrite your changes: commit them, or set them aside with git stash, then update.`;
+
+  // Beta: the latest commit on main, signed or not.
+  async function checkBeta(base, ref, rel) {
+    const tip = (await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`])).out;
+    if (!/^[0-9a-f]{40,64}$/.test(tip)) return set({ ...base, kind: "error", message: `Could not read ${base.remote}/${UPDATE_BRANCH} after checking it.` });
+    Object.assign(base, { target: tip, latest: await versionAt(tip, rel) });
+    const at = base.latest ? ` (version ${base.latest})` : "";
+    if ((await git(["merge-base", "--is-ancestor", tip, "HEAD"])).code === 0) {
+      return set({ ...base, kind: "current", message: `You have the latest commit on ${UPDATE_BRANCH}${at}.` });
+    }
+    const [ahead, behind] = (await git(["rev-list", "--left-right", "--count", `HEAD...${tip}`])).out.split(/\s+/).map((n) => Number(n) || 0);
+    Object.assign(base, { ahead, behind, commits: await commitsTo(tip) });
+    const news = `${plural(behind, "new commit")} on ${UPDATE_BRANCH}${at}`;
+    if (ahead) {
+      return set({ ...base, kind: "diverged", available: true, message: `There ${behind === 1 ? "is" : "are"} ${news}, but this copy has ${plural(ahead, "commit")} of its own, so Update can't simply move it forward. Update leaves it alone; merge or rebase by hand.` });
+    }
+    const files = await changedFiles();
+    if (files.length) return set({ ...base, kind: "dirty", available: true, message: `There ${behind === 1 ? "is" : "are"} ${news}, but ${dirtyText(files)}` });
+    return set({ ...base, kind: "available", available: true, can: true,
+      message: `There ${behind === 1 ? "is" : "are"} ${news}. Beta installs the latest commits on ${UPDATE_BRANCH}; they are not signed releases.` });
+  }
 
   async function doCheck() {
     st.checking = true;
+    ch = channelNow();
     try {
       if (isOff()) {
         return set({ kind: "off", message: "Update is turned off on this laptop (setting updates off, or WAYFINDER_UPDATES=off), so Wayfinder neither checks for nor installs new versions. Whoever manages Wayfinder here installs new releases." });
@@ -5052,8 +5120,9 @@ function makeUpdater(opts) {
       const f = await git(["fetch", "--quiet", "--no-tags", "--prune", remote, `+refs/heads/${UPDATE_BRANCH}:${ref}`, `+refs/tags/v*:${TAG_NS}v*`], 90000);
       if (f.code !== 0) return set({ kind: "offline", branch, remote, message: `Could not check ${remote} for updates: ${gitError(f)}` });
       const base = { branch, remote };
+      if (ch.channel === "beta") return await checkBeta(base, ref, rel);
 
-      // The newest release tag that is on main.
+      // Stable: the newest release tag that is on main.
       const list = (await git(["for-each-ref", "--format=%(refname:strip=3)%09%(objecttype)%09%(*objectname)", TAG_NS])).out;
       const tags = list.split(/\r?\n/).map((l) => l.split("\t"))
         .filter(([n, t, c]) => RELEASE_TAG.test(n || "") && t === "tag" && /^[0-9a-f]{40,64}$/.test(c || ""))
@@ -5067,14 +5136,14 @@ function makeUpdater(opts) {
       }
       Object.assign(base, { tag: release.name, target: release.commit });
       if (await ancestor(release.commit, "HEAD")) {
-        return set({ ...base, kind: "current", message: `You have the latest release, ${release.name}.` });
+        const head = (await git(["rev-parse", "HEAD"])).out;
+        return set({ ...base, kind: "current", message: head === release.commit ? `You have the latest release, ${release.name}.`
+          : `This copy is newer than the latest release, ${release.name} (it has later commits from main, for example from Beta). Stable installs the next signed release that is newer than this copy.` });
       }
       const [ahead, behind] = (await git(["rev-list", "--left-right", "--count", `HEAD...${release.commit}`])).out.split(/\s+/).map((n) => Number(n) || 0);
       Object.assign(base, { ahead, behind });
-      const log = (await git(["log", "--format=%h%x09%s", "-n", "15", `HEAD..${release.commit}`])).out;
-      base.commits = log ? log.split(/\r?\n/).map((l) => { const i = l.indexOf("\t"); return { hash: l.slice(0, i), subject: l.slice(i + 1).slice(0, 200) }; }) : [];
-      const m = /const VERSION = "([^"]{1,40})"/.exec((await git(["show", `${release.commit}:${rel}`])).stdout || "");
-      base.latest = m ? m[1] : "";
+      base.commits = await commitsTo(release.commit);
+      base.latest = await versionAt(release.commit, rel);
       const news = `Release ${release.name} is out`;
       if (ahead) {
         return set({ ...base, kind: "diverged", available: true, message: `${news}, but this copy has ${plural(ahead, "commit")} of its own, so Update can't simply move it forward. Update leaves it alone; merge or rebase by hand.` });
@@ -5094,12 +5163,8 @@ function makeUpdater(opts) {
       if (base.latest !== release.name.slice(1)) {
         return set({ ...base, kind: "unsigned", available: true, message: `${news}, but its wayfinder.cjs says version ${base.latest || "(none)"}, not ${release.name.slice(1)}, so Update won't install it.` });
       }
-      // Not trimmed: each line starts with two status columns, often " M".
-      const files = String((await git(["status", "--porcelain", "--untracked-files=no"])).stdout || "").split(/\r?\n/)
-        .filter((l) => l.trim()).map((l) => l.slice(3).trim());
-      if (files.length) {
-        return set({ ...base, kind: "dirty", available: true, message: `${news}, but you have changed ${files.slice(0, 5).join(", ")}${files.length > 5 ? ` and ${files.length - 5} more` : ""} in this folder. Update won't overwrite your changes: commit them, or set them aside with git stash, then update.` });
-      }
+      const files = await changedFiles();
+      if (files.length) return set({ ...base, kind: "dirty", available: true, message: `${news}, but ${dirtyText(files)}` });
       return set({ ...base, kind: "available", available: true, can: true, message: `${news}, signed with a key in ${SIGNERS_FILE}.` });
     } catch (e) {
       return set({ kind: "error", message: "Could not check for updates: " + e.message });
@@ -5114,9 +5179,14 @@ function makeUpdater(opts) {
     return running;
   }
 
-  async function apply() {
+  // expect.target: the commit the person was shown. If a check now finds
+  // another (main moved, or the channel changed), nothing is installed.
+  async function apply(expect = {}) {
     const s = await check();
     if (!s.can) return { ok: false, error: s.message || "Nothing to update." };
+    if (expect.target && expect.target !== s.target) {
+      return { ok: false, error: `Something newer came out on ${s.channel === "beta" ? "main" : "the " + s.channel + " channel"} since you checked, so nothing was installed. Press Update again to see it.` };
+    }
     const { remote, latest, behind, target, tag } = s;
     const old = (await git(["rev-parse", "HEAD"])).out;
     const merged = await git(["merge", "--ff-only", "--quiet", target], 60000);
@@ -5129,8 +5199,8 @@ function makeUpdater(opts) {
       return { ok: false, error: `The new version didn't start (${v.error}), so Wayfinder stayed on ${current}.` };
     }
     const to = v.version || latest;
-    set({ kind: "updated", branch: UPDATE_BRANCH, remote, latest: to, tag, message: `Updated to ${to}. Restart Wayfinder to use it.` });
-    return { ok: true, from: current, to, commits: behind };
+    set({ kind: "updated", branch: UPDATE_BRANCH, remote, latest: to, tag, target, message: `Updated to ${to}. Restart Wayfinder to use it.` });
+    return { ok: true, from: current, to, commits: behind, channel: s.channel };
   }
 
   return { state: st, check, apply };
@@ -5484,6 +5554,9 @@ body.demo .topbar { border-bottom: 3px solid #8b6cf0; }
 .update-btn { margin-left: auto; }
 .update-btn.has-update { background: #34d399; border-color: #34d399; color: #0f3d3e; font-weight: 600; }
 .update-btn.has-update:hover:not(:disabled) { color: #0f3d3e; border-color: #fff; }
+.chan-tag { margin-left: 6px; padding: 1px 6px; border-radius: 8px; font-size: 11px; font-weight: 600; background: #fde68a; color: #6b4e00; vertical-align: 1px; }
+.chan-seg { margin-bottom: 8px; }
+.seg-btn:disabled { cursor: not-allowed; opacity: .6; }
 .quit-btn { background: transparent; color: #fff; border-color: #2f6a6b; }
 .quit-btn:hover:not(:disabled) { border-color: #fff; color: #fff; }
 .update-list { margin: 0 0 12px; padding-left: 18px; max-height: 220px; overflow: auto; }
@@ -8219,7 +8292,8 @@ function uiBrowserApp() {
     }
   }
 
-  // Update (top bar): shows when a new signed release is on main; updates
+  // Update (top bar): shows when there is something new on the channel
+  // (Stable: a signed release on main; Beta: new commits on main); updates
   // this copy with git and restarts Wayfinder. The server checks now and
   // then (unless Update is turned off); pressing Update checks again first.
   let updateSeen = "";
@@ -8229,9 +8303,12 @@ function uiBrowserApp() {
     updateSeen = sig;
     const b = $("update");
     const has = !!(u && u.available);
+    const beta = !!(u && u.channel === "beta");
     b.classList.toggle("has-update", has);
     b.textContent = has ? "Update" + (u.behind ? " (" + u.behind + " new)" : "") : "Update";
+    if (beta) b.append(el("span", { class: "chan-tag" }, "Beta"));
     b.title = u && u.kind === "off" ? "Update is turned off on this laptop"
+      : beta ? (has ? "New commits on main" + (u.latest ? ", version " + u.latest : "") + " (Beta channel)" : "Check main for new commits (Beta channel)")
       : has ? "A new signed release of Wayfinder" + (u.latest ? ": " + u.latest : "") : "Check for a new signed release of Wayfinder";
   }
 
@@ -8248,20 +8325,38 @@ function uiBrowserApp() {
     }
     b.disabled = false;
     updateSeen = "";
-    showUpdate({ available: u.available, can: u.can, behind: u.behind, latest: u.latest, kind: u.kind });
+    showUpdate({ available: u.available, can: u.can, behind: u.behind, latest: u.latest, kind: u.kind, channel: u.channel });
+    const beta = u.channel === "beta";
     const body = el("div", {});
+    // Channel: Stable (signed releases) or Beta (latest commits on main).
+    const pickChannel = (v) => async () => {
+      if (v === u.channel || u.channelLocked) return;
+      try { await api("/api/settings", { method: "PUT", body: { update_channel: v } }); } catch (e) { return toast(e.message, true); }
+      $("modal").hidden = true;
+      openUpdate();
+    };
+    const segBtn = (v, label, tip) => el("button", { class: "seg-btn" + (u.channel === v ? " on" : ""), "aria-pressed": u.channel === v ? "true" : "false",
+      title: tip, disabled: !!u.channelLocked, onclick: pickChannel(v) }, label);
+    body.append(el("div", { class: "seg chan-seg", role: "group", "aria-label": "Update channel" },
+      el("span", { class: "seg-label" }, "Channel"),
+      segBtn("stable", "Stable", "Signed releases only"),
+      segBtn("beta", "Beta", "The latest commits on main")));
+    body.append(el("p", { class: "note-muted" }, (beta
+      ? "Beta: installs the latest commits on main as soon as they are pushed. They are not signed releases, so use it to try changes early."
+      : "Stable: installs only signed releases.")
+      + (u.channelLocked ? " WAYFINDER_UPDATE_CHANNEL sets the channel on this laptop." : "")));
     if (u.commits && u.commits.length) {
       body.append(el("ul", { class: "update-list" }, ...u.commits.map((c) => el("li", {}, el("code", {}, c.hash), c.subject))));
       if (u.behind > u.commits.length) body.append(el("p", {}, "And " + (u.behind - u.commits.length) + " more."));
     }
     const to = u.latest && u.latest !== u.current ? " to " + u.latest : "";
-    const title = u.can ? "Update Wayfinder" + to + "?" : u.kind === "current" ? "Wayfinder is up to date"
-      : u.kind === "updated" ? "Wayfinder was updated" : u.kind === "off" ? "Update is turned off" : u.available ? "A new release is out" : "Update isn't available here";
+    const title = u.can ? "Update Wayfinder" + to + (beta ? " (Beta)" : "") + "?" : u.kind === "current" ? "Wayfinder is up to date"
+      : u.kind === "updated" ? "Wayfinder was updated" : u.kind === "off" ? "Update is turned off" : u.available ? (beta ? "New commits on main" : "A new release is out") : "Update isn't available here";
     const text = u.can ? u.message + " Update installs it and restarts Wayfinder (" + u.current + to + "). Open terminal windows and tunnels keep running."
       : (u.kind === "current" ? "This is Wayfinder " + u.current + ". " : "") + u.message;
     modal({ title, text, body, noOk: !u.can, okLabel: "Update now", onOk: async () => {
       $("modal-ok").textContent = "Updating...";
-      const out = await api("/api/update/apply", { method: "POST" });
+      const out = await api("/api/update/apply", { method: "POST", body: { target: u.target || "" } });
       toast(out.message);
       updateSeen = "";
       showUpdate(out.update);
@@ -8599,7 +8694,7 @@ async function main(argv, io) {
         server = await startUI({ port, token, session, instance: crypto.randomBytes(8).toString("hex"), onTab: () => { tabSeen = true; },
           doctorOnStart: loadSettings(h).doctor_on_start !== false, background: detached, onQuit, restart,
           updater: io.updater === undefined ? makeUpdater({ runner: deps().runner, version: VERSION,
-            off: () => updatesOff(loadSettings(h), io.getenv) }) : io.updater,
+            off: () => updatesOff(loadSettings(h), io.getenv), channel: () => updateChannel(loadSettings(h), io.getenv) }) : io.updater,
           updateCheckOnStart: io.updateCheckOnStart !== false,
           home: h, deps: deps(), version: VERSION }, io.noReplace ? null : (m) => io.out(m));
       } catch (e) {
@@ -8671,17 +8766,21 @@ async function main(argv, io) {
         io.out(`wt-window: ${view.settings.wt_window}   (tabs: every Connect is a tab in one Windows Terminal window, new: a new window each time)\n`);
         io.out(`wt-reuse: ${view.settings.wt_reuse}   (switch: Connect to something already open switches to its tab, new-tab: always a new tab)\n`);
         io.out(`kube-prompt: ${view.settings.kube_prompt}   (short: [cluster] folder$, full: [cluster] + your prompt, off: your prompt)\n`);
-        io.out(`updates: ${updatesOff(view.settings, io.getenv) ? "off" : "on"}   (on: the UI checks for signed releases and offers Update, off: no checks${updatesOff({}, io.getenv) ? "; WAYFINDER_UPDATES=off is set" : ""})\n`);
+        io.out(`updates: ${updatesOff(view.settings, io.getenv) ? "off" : "on"}   (on: the UI checks for updates and offers Update, off: no checks${updatesOff({}, io.getenv) ? "; WAYFINDER_UPDATES=off is set" : ""})\n`);
+        const uc = updateChannel(view.settings, io.getenv);
+        io.out(`update-channel: ${uc.channel}   (stable: signed releases only, beta: the latest commits on main${uc.locked ? "; set by WAYFINDER_UPDATE_CHANNEL" : ""})\n`);
         if (view.wslWindow) io.out(`${view.platform === "win32" ? "UI Connect for Kubernetes opens" : "UI Connect and Sign in open (WSL)"}: ${view.wslWindow}\n`);
         io.out("\nChange with: node wayfinder.cjs settings terminal <choice>   or   settings shell <choice>" +
           (view.platform === "win32" ? "   or   settings wsl-distro <name|default>" : "") + "\n");
         return 0;
       }
-      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt", "wt-window", "wt-reuse", "updates"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt|wt-window|wt-reuse|updates <choice>]\n"); return 2; }
+      if (args.length !== 2 || !["terminal", "shell", "wsl-distro", "kube-prompt", "wt-window", "wt-reuse", "updates", "update-channel"].includes(args[0])) { io.err("usage: node wayfinder.cjs settings [terminal|shell|wsl-distro|kube-prompt|wt-window|wt-reuse|updates|update-channel <choice>]\n"); return 2; }
       try {
-        const key = { "wsl-distro": "wsl_distro", "kube-prompt": "kube_prompt", "wt-window": "wt_window", "wt-reuse": "wt_reuse" }[args[0]] || args[0];
+        const key = { "wsl-distro": "wsl_distro", "kube-prompt": "kube_prompt", "wt-window": "wt_window", "wt-reuse": "wt_reuse", "update-channel": "update_channel" }[args[0]] || args[0];
         const saved = saveSettings(home(), { [key]: args[1] });
         io.out(`${args[0]} set to ${saved[key] || "default"}\n`);
+        if (key === "update_channel" && updateChannel(saved, io.getenv).locked) io.out(`WAYFINDER_UPDATE_CHANNEL is set on this laptop, so Update keeps using ${updateChannel(saved, io.getenv).channel} until it is removed.\n`);
+        if (key === "update_channel" && saved.update_channel === "beta") io.out("Beta installs the latest commits on main, which are not signed releases. Update needs a git clone on main with no local changes.\n");
         return 0;
       } catch (e) {
         io.err(e.message + "\n");
@@ -8838,7 +8937,7 @@ module.exports = {
   kubeCommand, kubeconfigFor, discover, toResourceName, planShell, wslenvFor, windowTitle, cleanTitle, KUBE_BASHRC, wslBrowser, WSL_BROWSER_SH, windowFor, wslProfileName, stripJsonComments, parseWslList, WSL_BASHRC, planTerminal, loadSettings, saveSettings, settingsView, checkGroups, groupsInUse, rememberGroups, cloudEnv, doctorCloud, ACTION_BY_TYPE, TYPES_BY_CLOUD,
   parseStsCredentials, upsertIniSection, writeStsCredentials, whoAmI, login, sshCommand, dbCommand, launchTerminal,
   findByNameTags, pickByNameTag, resolveInstance, searchInstances, listSsmInstances, searchClusters,
-  makeUpdater, readUiLock, writeTicket, takeTicket, parseSigners, verifySshSignature, splitSignedTag, updatesOff,
+  makeUpdater, readUiLock, writeTicket, takeTicket, parseSigners, verifySshSignature, splitSignedTag, updatesOff, updateChannel,
 };
 
 if (require.main === module) {
